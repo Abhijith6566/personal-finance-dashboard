@@ -8,12 +8,49 @@ Run locally:
 from __future__ import annotations
 
 from datetime import date, timedelta
+import re
 
 import pandas as pd
 import streamlit as st
 
 import db
 import plaid_connect
+
+US_STATES = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
+    "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
+    "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+    "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
+    "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+    "DC",
+}
+_TRAILING_STATE_RE = re.compile(r"(?:^|[\s,])([A-Z]{2})(?:\s+\d{5}(?:-\d{4})?)?\s*$")
+
+
+def resolve_location(
+    city: str, region: str, description: str, payment_channel: str
+) -> str:
+    """Format location as 'City, ST' or 'ST', falling back to description state or 'Online'."""
+    c = (city or "").strip()
+    r = (region or "").strip()
+    if c and r:
+        return f"{c}, {r}"
+    if c:
+        return c
+    if r:
+        return r
+
+    # Fallback 1: check raw description for a trailing 2-letter US state code
+    desc = (description or "").strip()
+    match = _TRAILING_STATE_RE.search(desc)
+    if match and match.group(1) in US_STATES:
+        return match.group(1)
+
+    # Fallback 3: label digital purchases as Online
+    if (payment_channel or "").strip().lower() == "online":
+        return "Online"
+
+    return ""
 
 st.set_page_config(
     page_title="Personal Finance Dashboard",
@@ -88,11 +125,14 @@ def load_transactions_df() -> pd.DataFrame:
     if not df.empty:
         df["date"] = pd.to_datetime(df["date"])
         df["month"] = df["date"].dt.to_period("M").astype(str)
-        city = df["location_city"].fillna("").str.strip()
-        region = df["location_region"].fillna("").str.strip()
         df["location"] = [
-            f"{c}, {r}" if c and r else (c or r or "")
-            for c, r in zip(city, region)
+            resolve_location(c, r, d, ch)
+            for c, r, d, ch in zip(
+                df["location_city"].fillna(""),
+                df["location_region"].fillna(""),
+                df["description"].fillna(""),
+                df["payment_channel"].fillna(""),
+            )
         ]
     return df
 
