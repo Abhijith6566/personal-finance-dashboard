@@ -1,4 +1,7 @@
 .env
+.env.*
+!.env.example
+*.env
 tokens.json
 finance.db
 *.db
