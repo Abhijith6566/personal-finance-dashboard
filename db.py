@@ -93,6 +93,13 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 category_detailed TEXT,
                 custom_category TEXT,
                 payment_channel TEXT,
+                location_address TEXT,
+                location_city TEXT,
+                location_region TEXT,
+                location_postal_code TEXT,
+                location_country TEXT,
+                location_lat REAL,
+                location_lon REAL,
                 updated_at TEXT,
                 FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE,
                 FOREIGN KEY (item_id) REFERENCES items(item_id) ON DELETE CASCADE
@@ -103,6 +110,26 @@ def init_db(db_path: Path = DB_PATH) -> None:
             CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_primary);
             """
         )
+
+        # Safe migration for existing finance.db files created before location support
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+        location_cols = [
+            ("location_address", "TEXT"),
+            ("location_city", "TEXT"),
+            ("location_region", "TEXT"),
+            ("location_postal_code", "TEXT"),
+            ("location_country", "TEXT"),
+            ("location_lat", "REAL"),
+            ("location_lon", "REAL"),
+        ]
+        for col_name, col_type in location_cols:
+            if col_name not in existing_cols:
+                conn.execute(
+                    f"ALTER TABLE transactions ADD COLUMN {col_name} {col_type}"
+                )
 
 
 def upsert_item(item_id: str, label: str, env: str, db_path: Path = DB_PATH) -> None:
@@ -140,6 +167,16 @@ def set_sync_cursor(item_id: str, cursor: str, db_path: Path = DB_PATH) -> None:
             """,
             (cursor, utc_now_iso(), item_id),
         )
+
+
+def reset_sync_cursors(item_id: str | None = None, db_path: Path = DB_PATH) -> None:
+    """Clear saved sync cursor(s) to force a full backfill from Plaid."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        if item_id:
+            conn.execute("UPDATE items SET sync_cursor = NULL WHERE item_id = ?", (item_id,))
+        else:
+            conn.execute("UPDATE items SET sync_cursor = NULL")
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -238,6 +275,7 @@ def apply_transaction_sync(
         pfc = _get(tx, "personal_finance_category") or {}
         primary = _get(pfc, "primary") or "UNCATEGORIZED"
         detailed = _get(pfc, "detailed") or ""
+        loc = _get(tx, "location") or {}
         tx_date = _get(tx, "date")
         date_str = tx_date.isoformat() if hasattr(tx_date, "isoformat") else str(tx_date)
 
@@ -246,9 +284,11 @@ def apply_transaction_sync(
             INSERT INTO transactions (
                 transaction_id, account_id, item_id, date, name, merchant_name,
                 amount, currency, pending, category_primary, category_detailed,
-                payment_channel, updated_at
+                payment_channel, location_address, location_city, location_region,
+                location_postal_code, location_country, location_lat, location_lon,
+                updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(transaction_id) DO UPDATE SET
                 account_id = excluded.account_id,
                 date = excluded.date,
@@ -260,6 +300,13 @@ def apply_transaction_sync(
                 category_primary = excluded.category_primary,
                 category_detailed = excluded.category_detailed,
                 payment_channel = excluded.payment_channel,
+                location_address = excluded.location_address,
+                location_city = excluded.location_city,
+                location_region = excluded.location_region,
+                location_postal_code = excluded.location_postal_code,
+                location_country = excluded.location_country,
+                location_lat = excluded.location_lat,
+                location_lon = excluded.location_lon,
                 updated_at = excluded.updated_at
             """,
             (
@@ -275,6 +322,13 @@ def apply_transaction_sync(
                 primary,
                 detailed,
                 str(_get(tx, "payment_channel", "")),
+                _get(loc, "address"),
+                _get(loc, "city"),
+                _get(loc, "region"),
+                _get(loc, "postal_code"),
+                _get(loc, "country"),
+                _get(loc, "lat"),
+                _get(loc, "lon"),
                 now,
             ),
         )

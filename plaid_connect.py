@@ -151,6 +151,7 @@ def sync_bank(
     label: str,
     access_token: str,
     item_id: str,
+    full_resync: bool = False,
 ) -> dict[str, int]:
     """Sync balances and incremental transactions for one bank into SQLite."""
     db.init_db()
@@ -160,7 +161,9 @@ def sync_bank(
     bal_res = client.accounts.get_balance(access_token=access_token)
     acct_count = db.upsert_accounts(item_id=item_id, accounts=bal_res.accounts)
 
-    # 2. Incrementally sync transactions using saved cursor
+    # 2. Incrementally sync transactions using saved cursor (or full backfill if requested)
+    if full_resync:
+        db.reset_sync_cursors(item_id)
     cursor = db.get_sync_cursor(item_id) or ""
     totals = {"accounts": acct_count, "added": 0, "modified": 0, "removed": 0}
     has_more = True
@@ -190,7 +193,7 @@ def sync_bank(
     return totals
 
 
-def sync_all_banks(client=None) -> list[dict[str, Any]]:
+def sync_all_banks(client=None, full_resync: bool = False) -> list[dict[str, Any]]:
     """Sync all saved banks that match the active PLAID_ENV."""
     if client is None:
         client = get_client()
@@ -208,6 +211,7 @@ def sync_all_banks(client=None) -> list[dict[str, Any]]:
             label=label,
             access_token=info["access_token"],
             item_id=info["item_id"],
+            full_resync=full_resync,
         )
         results.append({"bank": label, **stats})
 
@@ -281,15 +285,21 @@ def main() -> None:
         action="store_true",
         help="Sync all saved banks to finance.db and print a summary",
     )
+    parser.add_argument(
+        "--full-resync",
+        action="store_true",
+        help="Reset sync cursors and re-fetch all transactions (e.g. to backfill location)",
+    )
     args = parser.parse_args()
 
     db.init_db()
     client = get_client()
     env_name = get_plaid_env()
 
-    if args.sync:
-        print(f"Syncing all '{env_name}' banks into {db.DB_PATH.name}...")
-        results = sync_all_banks(client)
+    if args.sync or args.full_resync:
+        mode = "Full re-sync" if args.full_resync else "Syncing"
+        print(f"{mode} for all '{env_name}' banks into {db.DB_PATH.name}...")
+        results = sync_all_banks(client, full_resync=args.full_resync)
         if not results:
             print(f"No saved banks found for '{env_name}'.")
             return

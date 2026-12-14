@@ -70,7 +70,14 @@ def load_transactions_df() -> pd.DataFrame:
                 t.category_detailed AS subcategory,
                 t.custom_category,
                 t.pending,
-                t.payment_channel
+                t.payment_channel,
+                t.location_address,
+                t.location_city,
+                t.location_region,
+                t.location_postal_code,
+                t.location_country,
+                t.location_lat,
+                t.location_lon
             FROM transactions t
             JOIN accounts a ON a.account_id = t.account_id
             JOIN items i ON i.item_id = t.item_id
@@ -81,6 +88,12 @@ def load_transactions_df() -> pd.DataFrame:
     if not df.empty:
         df["date"] = pd.to_datetime(df["date"])
         df["month"] = df["date"].dt.to_period("M").astype(str)
+        city = df["location_city"].fillna("").str.strip()
+        region = df["location_region"].fillna("").str.strip()
+        df["location"] = [
+            f"{c}, {r}" if c and r else (c or r or "")
+            for c, r in zip(city, region)
+        ]
     return df
 
 
@@ -134,6 +147,21 @@ if st.sidebar.button("Sync Now from Plaid", type="primary", use_container_width=
                 )
         except Exception as exc:
             st.sidebar.error(f"Sync failed: {exc}")
+
+if st.sidebar.button("Full Re-sync (Backfill Locations)", use_container_width=True):
+    with st.spinner("Re-syncing all transactions from Plaid to backfill locations..."):
+        try:
+            results = plaid_connect.sync_all_banks(full_resync=True)
+            clear_caches()
+            if not results:
+                st.sidebar.warning(f"No saved banks for '{active_env}'.")
+            else:
+                total_tx = sum(r["added"] + r["modified"] for r in results)
+                st.sidebar.success(
+                    f"Backfilled {total_tx} transaction(s) across {len(results)} bank(s)."
+                )
+        except Exception as exc:
+            st.sidebar.error(f"Full re-sync failed: {exc}")
 
 st.sidebar.divider()
 
@@ -241,8 +269,8 @@ c4.metric("Checking & Savings", f"${cash_balance:,.2f}")
 c5.metric("Credit Card Balances", f"${credit_balance:,.2f}")
 
 # --- Main Tabs ---
-tab_overview, tab_accounts, tab_transactions = st.tabs(
-    ["Overview & Categories", "Accounts & Balances", "Transactions & Overrides"]
+tab_overview, tab_locations, tab_accounts, tab_transactions = st.tabs(
+    ["Overview & Categories", "Locations & Map", "Accounts & Balances", "Transactions & Overrides"]
 )
 
 with tab_overview:
@@ -294,6 +322,51 @@ with tab_overview:
                 monthly_df["Net"] = monthly_df["Inflow"] - monthly_df["Spending"]
                 st.dataframe(monthly_df.round(2), use_container_width=True)
 
+with tab_locations:
+    st.subheader("Spending by Location")
+    if spending_df.empty:
+        st.info("No spending transactions in this range.")
+    else:
+        map_df = spending_df.dropna(subset=["location_lat", "location_lon"]).copy()
+        loc_df = spending_df[spending_df["location"] != ""].copy()
+
+        if not map_df.empty:
+            st.caption(f"Showing {len(map_df)} in-store purchase(s) with GPS coordinates.")
+            st.map(
+                map_df.rename(columns={"location_lat": "lat", "location_lon": "lon"})[
+                    ["lat", "lon"]
+                ]
+            )
+        else:
+            st.info(
+                "No GPS coordinates found on current transactions yet. "
+                "If you synced before this update, click **Full Re-sync (Backfill Locations)** in the sidebar. "
+                "(Note: online purchases usually don't include coordinates.)"
+            )
+
+        if not loc_df.empty:
+            st.subheader("Top Cities / States")
+            city_summary = (
+                loc_df.groupby("location", as_index=False)
+                .agg(tx_count=("amount", "count"), total_spend=("amount", "sum"))
+                .sort_values("total_spend", ascending=False)
+            )
+            c_left, c_right = st.columns(2)
+            with c_left:
+                st.bar_chart(city_summary.set_index("location")["total_spend"].head(15))
+            with c_right:
+                st.dataframe(
+                    city_summary.rename(
+                        columns={
+                            "location": "City, State",
+                            "tx_count": "Txns",
+                            "total_spend": "Spend ($)",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
 with tab_accounts:
     st.subheader("Linked Accounts")
     display_accts = filtered_accounts[
@@ -332,6 +405,7 @@ with tab_transactions:
             "bank",
             "account_name",
             "merchant",
+            "location",
             "category",
             "subcategory",
             "amount",
