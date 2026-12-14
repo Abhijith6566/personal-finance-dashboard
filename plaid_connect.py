@@ -162,44 +162,44 @@ def sync_bank(
     # 1. Fetch latest balances and account metadata
     bal_res = client.accounts.get_balance(access_token=access_token)
     acct_count = db.upsert_accounts(item_id=item_id, accounts=bal_res.accounts)
-    has_investment_acct = any(
-        str(getattr(a, "type", "")).lower() == "investment" for a in bal_res.accounts
-    )
+    acct_types = {str(getattr(a, "type", "")).lower() for a in bal_res.accounts}
+    has_investment_acct = "investment" in acct_types
+    has_non_investment_acct = any(t != "investment" for t in acct_types)
 
-    # 2. Incrementally sync transactions using saved cursor (or full backfill if requested)
-    if full_resync:
-        db.reset_sync_cursors(item_id)
-    cursor = db.get_sync_cursor(item_id) or ""
+    # 2. Incrementally sync bank/credit-card transactions (skip for investment-only brokerages)
     totals = {"accounts": acct_count, "added": 0, "modified": 0, "removed": 0, "holdings": 0}
-    has_more = True
+    if has_non_investment_acct:
+        if full_resync:
+            db.reset_sync_cursors(item_id)
+        cursor = db.get_sync_cursor(item_id) or ""
+        has_more = True
 
-    try:
-        while has_more:
-            req_kwargs: dict[str, Any] = {"access_token": access_token}
+        try:
+            while has_more:
+                req_kwargs: dict[str, Any] = {"access_token": access_token}
+                if cursor:
+                    req_kwargs["cursor"] = cursor
+                sync_res = client.transactions.sync(**req_kwargs)
+
+                batch_stats = db.apply_transaction_sync(
+                    item_id=item_id,
+                    added=sync_res.added,
+                    modified=sync_res.modified,
+                    removed=sync_res.removed,
+                )
+                totals["added"] += batch_stats["added"]
+                totals["modified"] += batch_stats["modified"]
+                totals["removed"] += batch_stats["removed"]
+
+                cursor = sync_res.next_cursor
+                has_more = bool(sync_res.has_more)
+
             if cursor:
-                req_kwargs["cursor"] = cursor
-            sync_res = client.transactions.sync(**req_kwargs)
-
-            batch_stats = db.apply_transaction_sync(
-                item_id=item_id,
-                added=sync_res.added,
-                modified=sync_res.modified,
-                removed=sync_res.removed,
-            )
-            totals["added"] += batch_stats["added"]
-            totals["modified"] += batch_stats["modified"]
-            totals["removed"] += batch_stats["removed"]
-
-            cursor = sync_res.next_cursor
-            has_more = bool(sync_res.has_more)
-
-        if cursor:
-            db.set_sync_cursor(item_id, cursor)
-    except Exception as exc:
-        # Investment-only brokerages may not support the transactions product
-        if not has_investment_acct:
-            raise
-        print(f"  Note: transactions sync skipped for investment item '{label}': {exc}")
+                db.set_sync_cursor(item_id, cursor)
+        except Exception as exc:
+            if not has_investment_acct:
+                raise
+            print(f"  Note: transactions sync skipped for '{label}': {exc}")
 
     # 3. Sync investment holdings if this Item includes brokerage/retirement accounts
     if has_investment_acct:
