@@ -144,8 +144,10 @@ def load_balance_history_df() -> pd.DataFrame:
             """
             SELECT
                 bh.recorded_date,
+                a.account_id,
                 i.label || ' - ' || a.name AS account_label,
                 a.type AS account_type,
+                a.subtype AS account_subtype,
                 bh.current
             FROM balance_history bh
             JOIN accounts a ON a.account_id = bh.account_id
@@ -159,10 +161,47 @@ def load_balance_history_df() -> pd.DataFrame:
     return df
 
 
+@st.cache_data(ttl=15)
+def load_savings_goals_df() -> pd.DataFrame:
+    with db.get_connection() as conn:
+        return pd.read_sql_query(
+            "SELECT account_id, goal_name, target_amount FROM savings_goals",
+            conn,
+        )
+
+
+@st.cache_data(ttl=15)
+def load_holdings_df() -> pd.DataFrame:
+    with db.get_connection() as conn:
+        return pd.read_sql_query(
+            """
+            SELECT
+                h.account_id,
+                i.label AS institution,
+                a.name AS account_name,
+                COALESCE(NULLIF(h.ticker, ''), h.security_name) AS ticker,
+                h.security_name,
+                h.security_type,
+                h.quantity,
+                h.institution_price,
+                h.institution_value,
+                h.cost_basis,
+                h.currency
+            FROM investment_holdings h
+            JOIN accounts a ON a.account_id = h.account_id
+            JOIN items i ON i.item_id = h.item_id
+            ORDER BY h.institution_value DESC
+            """,
+            conn,
+        )
+
+
 def clear_caches() -> None:
     load_accounts_df.clear()
     load_transactions_df.clear()
     load_balance_history_df.clear()
+    load_savings_goals_df.clear()
+    load_holdings_df.clear()
 
 
 # --- Sidebar Controls ---
@@ -290,27 +329,53 @@ total_inflow = float((-inflow_df["amount"]).sum()) if not inflow_df.empty else 0
 total_spend = float(spending_df["amount"].sum()) if not spending_df.empty else 0.0
 net_cash_flow = total_inflow - total_spend
 
-cash_balance = float(
-    filtered_accounts.loc[filtered_accounts["type"] == "depository", "current"]
+checking_balance = float(
+    filtered_accounts.loc[
+        filtered_accounts["subtype"].str.lower() == "checking", "current"
+    ]
+    .fillna(0)
+    .sum()
+)
+savings_balance = float(
+    filtered_accounts.loc[
+        filtered_accounts["subtype"].str.lower() == "savings", "current"
+    ]
+    .fillna(0)
+    .sum()
+)
+investment_balance = float(
+    filtered_accounts.loc[
+        filtered_accounts["type"].str.lower() == "investment", "current"
+    ]
     .fillna(0)
     .sum()
 )
 credit_balance = float(
-    filtered_accounts.loc[filtered_accounts["type"] == "credit", "current"]
+    filtered_accounts.loc[
+        filtered_accounts["type"].str.lower() == "credit", "current"
+    ]
     .fillna(0)
     .sum()
 )
 
-c1, c2, c3, c4, c5 = st.columns(5)
+c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("Cash Inflow", f"${total_inflow:,.2f}")
 c2.metric("Total Spending", f"${total_spend:,.2f}")
-c3.metric("Net Cash Flow", f"${net_cash_flow:,.2f}")
-c4.metric("Checking & Savings", f"${cash_balance:,.2f}")
-c5.metric("Credit Card Balances", f"${credit_balance:,.2f}")
+c3.metric("Checking", f"${checking_balance:,.2f}")
+c4.metric("Savings", f"${savings_balance:,.2f}")
+c5.metric("Investments", f"${investment_balance:,.2f}")
+c6.metric("Credit Cards", f"${credit_balance:,.2f}")
 
 # --- Main Tabs ---
-tab_overview, tab_locations, tab_accounts, tab_transactions = st.tabs(
-    ["Overview & Categories", "Locations & Map", "Accounts & Balances", "Transactions & Overrides"]
+tab_overview, tab_savings, tab_investments, tab_locations, tab_accounts, tab_transactions = st.tabs(
+    [
+        "Overview & Categories",
+        "Savings",
+        "Investments",
+        "Locations & Map",
+        "Accounts & Balances",
+        "Transactions & Overrides",
+    ]
 )
 
 with tab_overview:
@@ -361,6 +426,227 @@ with tab_overview:
                 st.bar_chart(monthly_df)
                 monthly_df["Net"] = monthly_df["Inflow"] - monthly_df["Spending"]
                 st.dataframe(monthly_df.round(2), use_container_width=True)
+
+with tab_savings:
+    st.subheader("Savings Buckets & Goals")
+    savings_accts = accounts_df[
+        accounts_df["subtype"].fillna("").str.lower() == "savings"
+    ].copy()
+    goals_df = load_savings_goals_df()
+
+    if savings_accts.empty:
+        st.info(
+            "No savings accounts linked yet. Link a bank with savings accounts via "
+            "`python plaid_connect.py` (option 1) and sync."
+        )
+    else:
+        savings_accts = savings_accts.merge(goals_df, on="account_id", how="left")
+        total_sav = float(savings_accts["current"].fillna(0).sum())
+
+        # Per-account cards & goal progress bars
+        cols = st.columns(min(len(savings_accts), 3))
+        for idx, (_, row) in enumerate(savings_accts.iterrows()):
+            col = cols[idx % len(cols)]
+            bal = float(row["current"] or 0.0)
+            pct_share = (bal / total_sav * 100) if total_sav > 0 else 0.0
+            goal_label = row["goal_name"] if pd.notna(row["goal_name"]) and str(row["goal_name"]).strip() else row["name"]
+            target = float(row["target_amount"]) if pd.notna(row["target_amount"]) else 0.0
+
+            with col:
+                st.metric(
+                    label=f"{goal_label} ({row['bank']})",
+                    value=f"${bal:,.2f}",
+                    delta=f"{pct_share:.1f}% of savings",
+                    delta_color="off",
+                )
+                if target > 0:
+                    progress = min(max(bal / target, 0.0), 1.0)
+                    st.progress(progress, text=f"Goal: ${bal:,.0f} / ${target:,.0f} ({progress*100:.0f}%)")
+                else:
+                    st.caption("No target set yet")
+
+        # Savings contributions, interest earned, and savings rate
+        sav_tx = tx_df[
+            (tx_df["account_subtype"].fillna("").str.lower() == "savings")
+            & (tx_df["date"].dt.date >= start_date)
+            & (tx_df["date"].dt.date <= end_date)
+        ].copy() if not tx_df.empty else pd.DataFrame()
+
+        if not sav_tx.empty:
+            # In Plaid, negative amount on a savings account = deposit/transfer IN; positive = withdrawal OUT
+            sav_tx["net_saved"] = -sav_tx["amount"]
+            net_saved_total = float(sav_tx["net_saved"].sum())
+            interest_df = sav_tx[
+                sav_tx["subcategory"].fillna("").str.contains("INTEREST", case=False)
+                | sav_tx["description"].fillna("").str.contains("INTEREST", case=False)
+            ]
+            interest_total = float((-interest_df["amount"]).sum()) if not interest_df.empty else 0.0
+            savings_rate = (net_saved_total / total_inflow * 100) if total_inflow > 0 else 0.0
+
+            s1, s2, s3 = st.columns(3)
+            s1.metric("Net Savings Contributions", f"${net_saved_total:,.2f}")
+            s2.metric("Interest Earned", f"${interest_total:,.2f}")
+            s3.metric("Savings Rate", f"{savings_rate:.1f}%")
+
+            st.subheader("Monthly Net Contributions by Savings Account")
+            monthly_sav = (
+                sav_tx.pivot_table(
+                    index="month", columns="account_name", values="net_saved", aggfunc="sum"
+                )
+                .fillna(0)
+                .sort_index()
+            )
+            st.bar_chart(monthly_sav)
+
+        # Growth over time from balance_history
+        hist_df = load_balance_history_df()
+        sav_hist = (
+            hist_df[hist_df["account_subtype"].fillna("").str.lower() == "savings"]
+            if not hist_df.empty
+            else pd.DataFrame()
+        )
+        if not sav_hist.empty:
+            st.subheader("Savings Balance History")
+            sav_pivot = sav_hist.pivot_table(
+                index="recorded_date", columns="account_label", values="current", aggfunc="last"
+            )
+            st.area_chart(sav_pivot)
+
+        # Edit goal targets
+        with st.expander("Set or Edit Savings Goals"):
+            acct_map = {
+                f"{r['bank']} - {r['name']} (${float(r['current'] or 0):,.2f})": r["account_id"]
+                for _, r in savings_accts.iterrows()
+            }
+            chosen_acct = st.selectbox("Savings Account", list(acct_map.keys()))
+            chosen_id = acct_map[chosen_acct]
+            existing_row = savings_accts[savings_accts["account_id"] == chosen_id].iloc[0]
+            default_name = (
+                str(existing_row["goal_name"])
+                if pd.notna(existing_row["goal_name"])
+                else str(existing_row["name"])
+            )
+            default_target = (
+                float(existing_row["target_amount"])
+                if pd.notna(existing_row["target_amount"])
+                else 0.0
+            )
+            g_name = st.text_input("Goal Name (e.g., Emergency Fund, Down Payment)", value=default_name)
+            g_target = st.number_input("Target Amount ($)", min_value=0.0, step=500.0, value=default_target)
+            if st.button("Save Goal"):
+                db.set_savings_goal(chosen_id, g_name, g_target)
+                clear_caches()
+                st.success("Savings goal saved!")
+                st.rerun()
+
+with tab_investments:
+    st.subheader("Investment Accounts & Holdings")
+    inv_accts = accounts_df[
+        accounts_df["type"].fillna("").str.lower() == "investment"
+    ].copy()
+    holdings_df = load_holdings_df()
+
+    if inv_accts.empty:
+        st.info(
+            "No investment accounts linked yet.\n\n"
+            "Run `python plaid_connect.py`, choose **2** (*Link a NEW investment / brokerage account*), "
+            "connect your brokerage (e.g., Fidelity, Vanguard, Schwab, Robinhood), and sync."
+        )
+    else:
+        total_inv = float(inv_accts["current"].fillna(0).sum())
+        inv_cols = st.columns(min(len(inv_accts) + 1, 4))
+        inv_cols[0].metric("Total Investments", f"${total_inv:,.2f}")
+        for idx, (_, row) in enumerate(inv_accts.iterrows(), start=1):
+            bal = float(row["current"] or 0.0)
+            pct = (bal / total_inv * 100) if total_inv > 0 else 0.0
+            inv_cols[idx % len(inv_cols)].metric(
+                label=f"{row['name']} ({row['bank']})",
+                value=f"${bal:,.2f}",
+                delta=f"{pct:.1f}% of portfolio",
+                delta_color="off",
+            )
+
+        if holdings_df.empty:
+            st.caption(
+                "Balances are synced! If you linked this institution with `transactions` only, "
+                "no individual holdings were returned. Linking brokerages with option **2** (`investments`) "
+                "populates tickers, quantities, and cost basis."
+            )
+        else:
+            holdings_df = holdings_df.copy()
+            holdings_df["gain_loss"] = holdings_df["institution_value"].fillna(0) - holdings_df["cost_basis"].fillna(0)
+            holdings_df["gain_loss_pct"] = holdings_df.apply(
+                lambda r: (r["gain_loss"] / r["cost_basis"] * 100)
+                if pd.notna(r["cost_basis"]) and r["cost_basis"] > 0
+                else None,
+                axis=1,
+            )
+
+            h_left, h_right = st.columns(2)
+            with h_left:
+                st.subheader("Allocation by Ticker")
+                by_ticker = (
+                    holdings_df.groupby("ticker", as_index=False)["institution_value"]
+                    .sum()
+                    .sort_values("institution_value", ascending=False)
+                )
+                st.bar_chart(by_ticker.set_index("ticker")["institution_value"].head(15))
+            with h_right:
+                st.subheader("Allocation by Asset Type")
+                by_type = (
+                    holdings_df.groupby("security_type", as_index=False)["institution_value"]
+                    .sum()
+                    .sort_values("institution_value", ascending=False)
+                )
+                st.bar_chart(by_type.set_index("security_type")["institution_value"])
+
+            st.subheader("Holdings Detail")
+            st.dataframe(
+                holdings_df[
+                    [
+                        "institution",
+                        "account_name",
+                        "ticker",
+                        "security_name",
+                        "security_type",
+                        "quantity",
+                        "institution_price",
+                        "institution_value",
+                        "cost_basis",
+                        "gain_loss",
+                        "gain_loss_pct",
+                    ]
+                ].rename(
+                    columns={
+                        "institution": "Brokerage",
+                        "account_name": "Account",
+                        "ticker": "Ticker",
+                        "security_name": "Name",
+                        "security_type": "Type",
+                        "quantity": "Qty",
+                        "institution_price": "Price ($)",
+                        "institution_value": "Value ($)",
+                        "cost_basis": "Cost Basis ($)",
+                        "gain_loss": "Gain/Loss ($)",
+                        "gain_loss_pct": "Gain/Loss (%)",
+                    }
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        hist_df = load_balance_history_df()
+        inv_hist = (
+            hist_df[hist_df["account_type"].fillna("").str.lower() == "investment"]
+            if not hist_df.empty
+            else pd.DataFrame()
+        )
+        if not inv_hist.empty:
+            st.subheader("Investment Value Over Time")
+            inv_pivot = inv_hist.pivot_table(
+                index="recorded_date", columns="account_label", values="current", aggfunc="last"
+            )
+            st.line_chart(inv_pivot)
 
 with tab_locations:
     st.subheader("Spending by Location")

@@ -114,11 +114,13 @@ def create_link_token(
     client,
     user_id: str = "personal-user-1",
     access_token: str | None = None,
+    products: list[str] | None = None,
 ) -> str:
     """
     Create a read-only Plaid link_token.
 
-    - New bank: pass access_token=None (requests read-only 'transactions' product).
+    - New bank/credit card: products=["transactions"] (default)
+    - New investment/brokerage account: products=["investments"]
     - Re-authenticate existing bank (Update Mode): pass the existing access_token.
       Update Mode preserves your existing Item slot on Plaid's 10-Item Free Trial.
     """
@@ -133,8 +135,8 @@ def create_link_token(
         # Update Mode: re-authenticate existing Item without consuming a new Item slot
         kwargs["access_token"] = access_token
     else:
-        # Read-only transactions product (never requests transfer/payment write access)
-        kwargs["products"] = ["transactions"]
+        # Strictly read-only products (never requests transfer/payment write access)
+        kwargs["products"] = products or ["transactions"]
 
     response = client.link.create_token(**kwargs)
     return response.link_token
@@ -160,35 +162,56 @@ def sync_bank(
     # 1. Fetch latest balances and account metadata
     bal_res = client.accounts.get_balance(access_token=access_token)
     acct_count = db.upsert_accounts(item_id=item_id, accounts=bal_res.accounts)
+    has_investment_acct = any(
+        str(getattr(a, "type", "")).lower() == "investment" for a in bal_res.accounts
+    )
 
     # 2. Incrementally sync transactions using saved cursor (or full backfill if requested)
     if full_resync:
         db.reset_sync_cursors(item_id)
     cursor = db.get_sync_cursor(item_id) or ""
-    totals = {"accounts": acct_count, "added": 0, "modified": 0, "removed": 0}
+    totals = {"accounts": acct_count, "added": 0, "modified": 0, "removed": 0, "holdings": 0}
     has_more = True
 
-    while has_more:
-        req_kwargs: dict[str, Any] = {"access_token": access_token}
+    try:
+        while has_more:
+            req_kwargs: dict[str, Any] = {"access_token": access_token}
+            if cursor:
+                req_kwargs["cursor"] = cursor
+            sync_res = client.transactions.sync(**req_kwargs)
+
+            batch_stats = db.apply_transaction_sync(
+                item_id=item_id,
+                added=sync_res.added,
+                modified=sync_res.modified,
+                removed=sync_res.removed,
+            )
+            totals["added"] += batch_stats["added"]
+            totals["modified"] += batch_stats["modified"]
+            totals["removed"] += batch_stats["removed"]
+
+            cursor = sync_res.next_cursor
+            has_more = bool(sync_res.has_more)
+
         if cursor:
-            req_kwargs["cursor"] = cursor
-        sync_res = client.transactions.sync(**req_kwargs)
+            db.set_sync_cursor(item_id, cursor)
+    except Exception as exc:
+        # Investment-only brokerages may not support the transactions product
+        if not has_investment_acct:
+            raise
+        print(f"  Note: transactions sync skipped for investment item '{label}': {exc}")
 
-        batch_stats = db.apply_transaction_sync(
-            item_id=item_id,
-            added=sync_res.added,
-            modified=sync_res.modified,
-            removed=sync_res.removed,
-        )
-        totals["added"] += batch_stats["added"]
-        totals["modified"] += batch_stats["modified"]
-        totals["removed"] += batch_stats["removed"]
-
-        cursor = sync_res.next_cursor
-        has_more = bool(sync_res.has_more)
-
-    if cursor:
-        db.set_sync_cursor(item_id, cursor)
+    # 3. Sync investment holdings if this Item includes brokerage/retirement accounts
+    if has_investment_acct:
+        try:
+            hold_res = client.investments.get_holdings(access_token=access_token)
+            totals["holdings"] = db.replace_investment_holdings(
+                item_id=item_id,
+                holdings=hold_res.holdings,
+                securities=hold_res.securities,
+            )
+        except Exception as exc:
+            print(f"  Note: holdings sync skipped for '{label}': {exc}")
 
     return totals
 
@@ -316,75 +339,82 @@ def main() -> None:
     while True:
         print(
             "\nChoose an action:\n"
-            "  1. Link a NEW bank (create link_token & open Plaid Link)\n"
-            "  2. Exchange public_token and save bank\n"
-            "  3. Re-authenticate existing bank (Update Mode - keeps Trial slot)\n"
-            "  4. Sync ALL saved banks to SQLite\n"
-            "  5. Sync ONE saved bank to SQLite\n"
-            "  6. View Cash Inflow & Spending by Category summary\n"
-            "  7. List saved banks\n"
-            "  8. Quit"
+            "  1. Link a NEW bank / credit card (checking, savings, credit)\n"
+            "  2. Link a NEW investment / brokerage account (read-only holdings)\n"
+            "  3. Exchange public_token and save institution\n"
+            "  4. Re-authenticate existing institution (Update Mode - keeps Trial slot)\n"
+            "  5. Sync ALL saved institutions to SQLite\n"
+            "  6. Sync ONE saved institution to SQLite\n"
+            "  7. View Cash Inflow & Spending by Category summary\n"
+            "  8. List saved institutions\n"
+            "  9. Quit"
         )
         choice = input("> ").strip()
 
         try:
             if choice == "1":
-                link_token = create_link_token(client)
+                link_token = create_link_token(client, products=["transactions"])
                 open_link_in_browser(link_token)
             elif choice == "2":
+                link_token = create_link_token(client, products=["investments"])
+                open_link_in_browser(link_token)
+            elif choice == "3":
                 public_token = input("Paste public_token: ").strip()
-                label = input("Give this bank a nickname (e.g., chase, sandbox-bank): ").strip()
+                label = input("Give this institution a nickname (e.g., chase, fidelity): ").strip()
                 if not public_token or not label:
                     print("Both public_token and nickname are required.")
                     continue
                 access_token, item_id = exchange_public_token(client, public_token)
                 save_token(label, access_token, item_id)
                 print(f"Saved '{label}' to {TOKENS_FILE.name} and registered in {db.DB_PATH.name}.")
-                sync_now = input("Sync balances & transactions now? [Y/n]: ").strip().lower()
+                sync_now = input("Sync balances, transactions & holdings now? [Y/n]: ").strip().lower()
                 if sync_now in ("", "y", "yes"):
                     stats = sync_bank(client, label, access_token, item_id)
                     print(
                         f"Synced '{label}': accounts={stats['accounts']} "
-                        f"added={stats['added']} modified={stats['modified']} removed={stats['removed']}"
+                        f"added={stats['added']} modified={stats['modified']} "
+                        f"removed={stats['removed']} holdings={stats['holdings']}"
                     )
-            elif choice == "3":
+            elif choice == "4":
                 picked = pick_saved_bank()
                 if picked:
                     label, info = picked
                     link_token = create_link_token(client, access_token=info["access_token"])
                     print(f"Opening Update Mode for '{label}' (no new Trial slot used)...")
                     open_link_in_browser(link_token)
-            elif choice == "4":
+            elif choice == "5":
                 results = sync_all_banks(client)
                 if not results:
-                    print(f"No saved banks for '{env_name}'.")
+                    print(f"No saved institutions for '{env_name}'.")
                 for r in results:
                     print(
                         f"  [{r['bank']}] accounts={r['accounts']} "
-                        f"added={r['added']} modified={r['modified']} removed={r['removed']}"
+                        f"added={r['added']} modified={r['modified']} "
+                        f"removed={r['removed']} holdings={r['holdings']}"
                     )
-            elif choice == "5":
+            elif choice == "6":
                 picked = pick_saved_bank()
                 if picked:
                     label, info = picked
                     stats = sync_bank(client, label, info["access_token"], info["item_id"])
                     print(
                         f"Synced '{label}': accounts={stats['accounts']} "
-                        f"added={stats['added']} modified={stats['modified']} removed={stats['removed']}"
+                        f"added={stats['added']} modified={stats['modified']} "
+                        f"removed={stats['removed']} holdings={stats['holdings']}"
                     )
-            elif choice == "6":
-                print_summary()
             elif choice == "7":
+                print_summary()
+            elif choice == "8":
                 tokens = load_tokens()
                 if not tokens:
-                    print("No saved banks yet.")
+                    print("No saved institutions yet.")
                 else:
                     for name, info in tokens.items():
                         print(f"  - {name} (env: {info.get('env')}, item_id: {info.get('item_id')})")
-            elif choice == "8":
+            elif choice == "9":
                 break
             else:
-                print("Please enter a number from 1 to 8.")
+                print("Please enter a number from 1 to 9.")
         except Exception as exc:
             print(f"Plaid API error: {exc}")
 

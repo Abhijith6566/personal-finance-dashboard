@@ -108,6 +108,32 @@ def init_db(db_path: Path = DB_PATH) -> None:
             CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);
             CREATE INDEX IF NOT EXISTS idx_tx_account ON transactions(account_id);
             CREATE INDEX IF NOT EXISTS idx_tx_category ON transactions(category_primary);
+
+            CREATE TABLE IF NOT EXISTS savings_goals (
+                account_id TEXT PRIMARY KEY,
+                goal_name TEXT,
+                target_amount REAL DEFAULT 0.0,
+                updated_at TEXT,
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS investment_holdings (
+                account_id TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                ticker TEXT,
+                security_name TEXT,
+                security_type TEXT,
+                quantity REAL,
+                institution_price REAL,
+                institution_value REAL,
+                cost_basis REAL,
+                currency TEXT,
+                updated_at TEXT,
+                PRIMARY KEY (account_id, security_id),
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE,
+                FOREIGN KEY (item_id) REFERENCES items(item_id) ON DELETE CASCADE
+            );
             """
         )
 
@@ -360,6 +386,71 @@ def set_custom_category(
             "UPDATE transactions SET custom_category = ? WHERE transaction_id = ?",
             (value, transaction_id),
         )
+
+
+def set_savings_goal(
+    account_id: str, goal_name: str, target_amount: float, db_path: Path = DB_PATH
+) -> None:
+    """Save or update a savings account's custom goal name and target dollar amount."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO savings_goals (account_id, goal_name, target_amount, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(account_id) DO UPDATE SET
+                goal_name = excluded.goal_name,
+                target_amount = excluded.target_amount,
+                updated_at = excluded.updated_at
+            """,
+            (account_id, goal_name.strip(), float(target_amount), utc_now_iso()),
+        )
+
+
+def replace_investment_holdings(
+    item_id: str,
+    holdings: Iterable[Any],
+    securities: Iterable[Any],
+    db_path: Path = DB_PATH,
+) -> int:
+    """Replace an item's investment holdings with the latest Plaid snapshot."""
+    init_db(db_path)
+    now = utc_now_iso()
+    sec_map = {_get(s, "security_id"): s for s in securities}
+    count = 0
+
+    with get_connection(db_path) as conn:
+        conn.execute("DELETE FROM investment_holdings WHERE item_id = ?", (item_id,))
+        for h in holdings:
+            sec_id = _get(h, "security_id")
+            sec = sec_map.get(sec_id, {})
+            conn.execute(
+                """
+                INSERT INTO investment_holdings (
+                    account_id, security_id, item_id, ticker, security_name,
+                    security_type, quantity, institution_price, institution_value,
+                    cost_basis, currency, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _get(h, "account_id"),
+                    sec_id,
+                    item_id,
+                    _get(sec, "ticker_symbol"),
+                    _get(sec, "name"),
+                    str(_get(sec, "type", "")),
+                    _get(h, "quantity"),
+                    _get(h, "institution_price"),
+                    _get(h, "institution_value"),
+                    _get(h, "cost_basis"),
+                    _get(h, "iso_currency_code") or "USD",
+                    now,
+                ),
+            )
+            count += 1
+
+    return count
 
 
 def get_category_and_inflow_summary(db_path: Path = DB_PATH) -> dict[str, Any]:
