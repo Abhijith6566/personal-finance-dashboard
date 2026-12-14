@@ -1,10 +1,15 @@
-# Plaid Python Starter
+# Personal Finance Dashboard (Plaid + SQLite + Streamlit)
 
-A minimal local setup for connecting Python to your Plaid developer account and linking bank accounts via Plaid Link.
+A local, read-only personal finance tracker that syncs credit card spending, checking/savings cash inflows, and account balances from Plaid into a local SQLite database (`finance.db`) and visualizes them with Streamlit.
+
+## Security & Read-Only Design
+- Requests only Plaid's read-only **`transactions`** product (never `transfer` or `payment_initiation`).
+- Secrets (`.env`, `tokens.json`) and local financial data (`finance.db`) are gitignored and never pushed to GitHub.
+- Supports **Plaid Link Update Mode** so re-authenticating an expired bank connection never uses up another slot on Plaid's 10-Item Free Trial.
 
 ## Setup
 
-1. Open PowerShell in this folder and install the Plaid SDK:
+1. Open PowerShell in this folder and install dependencies:
    ```powershell
    cd C:\Users\asibh\personal-finance-dashboard
    python -m pip install -r requirements.txt
@@ -14,26 +19,21 @@ A minimal local setup for connecting Python to your Plaid developer account and 
    ```powershell
    Copy-Item .env.example .env
    ```
-   - Start with `PLAID_ENV=sandbox` and your **Sandbox** secret to test with fake banks (`user_good` / `pass_good`).
-   - Switch to `PLAID_ENV=production` and your **Production** secret when you're ready to link real personal banks (requires Limited Production or Production access).
+   - Start with `PLAID_ENV=sandbox` and your **Sandbox** secret (`user_good` / `pass_good`) to test without using any of your 10 live Trial slots.
+   - Switch to `PLAID_ENV=production` and your **Production** secret when ready to link real banks.
 
-3. Run the interactive helper:
+3. Link a bank and sync to SQLite:
    ```powershell
    python plaid_connect.py
    ```
-   - Choose **1** to generate a `link_token` and open `link.html` in your browser.
-   - Sign in to your bank in Plaid Link and copy the `public_token`.
-   - Choose **2** to exchange the `public_token` for a reusable `access_token` (saved locally in `tokens.json`).
-   - Choose **3** or **4** to check balances or recent transactions.
+   - Choose **1** to open Plaid Link in your browser and sign in.
+   - Choose **2** to paste the `public_token`, name the bank, and sync balances & transactions to `finance.db`.
+   - For quick future syncs, run:
+     ```powershell
+     python plaid_connect.py --sync
+     ```
 
-## Using from an Interactive Python Shell
-
-You can also import the helper directly inside `python`:
-
-```python
-from plaid_connect import get_client, load_tokens, show_balances
-
-client = get_client()
-tokens = load_tokens()
-show_balances(client, tokens["sandbox-bank"]["access_token"])
-```
+4. Launch the Streamlit dashboard:
+   ```powershell
+   streamlit run dashboard.py
+   ```
