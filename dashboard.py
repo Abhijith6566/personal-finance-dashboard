@@ -52,6 +52,26 @@ def resolve_location(
 
     return ""
 
+
+RETIREMENT_SUBTYPES = {
+    "401k", "401a", "403b", "457b", "ira", "roth", "roth 401k",
+    "sep ira", "simple ira", "pension", "retirement",
+}
+
+
+def classify_investment_bucket(name: str, subtype: str) -> str:
+    """Separate investment accounts into Active, 401(k) & Retirement, Future RSUs, or HSA."""
+    n = (name or "").strip().lower()
+    st_val = (subtype or "").strip().lower()
+
+    if any(k in n for k in ("rsu", "stock plan", "unvested", "equity award")):
+        return "Future RSUs"
+    if st_val in RETIREMENT_SUBTYPES or any(k in n for k in ("401(k)", "401k", "roth", "ira")):
+        return "401(k) & Retirement"
+    if st_val == "hsa" or "health savings" in n or re.search(r"\bhsa\b", n):
+        return "HSA"
+    return "Active Investments"
+
 st.set_page_config(
     page_title="Personal Finance Dashboard",
     page_icon="💳",
@@ -343,13 +363,26 @@ savings_balance = float(
     .fillna(0)
     .sum()
 )
-investment_balance = float(
-    filtered_accounts.loc[
-        filtered_accounts["type"].str.lower() == "investment", "current"
+investment_accounts_all = filtered_accounts[
+    filtered_accounts["type"].str.lower() == "investment"
+].copy()
+if not investment_accounts_all.empty:
+    investment_accounts_all["inv_bucket"] = [
+        classify_investment_bucket(n, s)
+        for n, s in zip(
+            investment_accounts_all["name"].fillna(""),
+            investment_accounts_all["subtype"].fillna(""),
+        )
     ]
-    .fillna(0)
-    .sum()
-)
+    investment_balance = float(
+        investment_accounts_all.loc[
+            investment_accounts_all["inv_bucket"] != "Future RSUs", "current"
+        ]
+        .fillna(0)
+        .sum()
+    )
+else:
+    investment_balance = 0.0
 credit_balance = float(
     filtered_accounts.loc[
         filtered_accounts["type"].str.lower() == "credit", "current"
@@ -363,7 +396,7 @@ c1.metric("Cash Inflow", f"${total_inflow:,.2f}")
 c2.metric("Total Spending", f"${total_spend:,.2f}")
 c3.metric("Checking", f"${checking_balance:,.2f}")
 c4.metric("Savings", f"${savings_balance:,.2f}")
-c5.metric("Investments", f"${investment_balance:,.2f}")
+c5.metric("Investments (Excl. RSUs)", f"${investment_balance:,.2f}")
 c6.metric("Credit Cards", f"${credit_balance:,.2f}")
 
 # --- Main Tabs ---
@@ -553,27 +586,44 @@ with tab_investments:
             "connect your brokerage (e.g., Fidelity, Vanguard, Schwab, Robinhood), and sync."
         )
     else:
-        total_inv = float(inv_accts["current"].fillna(0).sum())
-        inv_cols = st.columns(min(len(inv_accts) + 1, 4))
-        inv_cols[0].metric("Total Investments", f"${total_inv:,.2f}")
-        for idx, (_, row) in enumerate(inv_accts.iterrows(), start=1):
-            bal = float(row["current"] or 0.0)
-            pct = (bal / total_inv * 100) if total_inv > 0 else 0.0
-            inv_cols[idx % len(inv_cols)].metric(
-                label=f"{row['name']} ({row['bank']})",
-                value=f"${bal:,.2f}",
-                delta=f"{pct:.1f}% of portfolio",
-                delta_color="off",
+        inv_accts["bucket"] = [
+            classify_investment_bucket(n, s)
+            for n, s in zip(
+                inv_accts["name"].fillna(""),
+                inv_accts["subtype"].fillna(""),
             )
+        ]
 
-        if holdings_df.empty:
-            st.caption(
-                "Balances are synced! If you linked this institution with `transactions` only, "
-                "no individual holdings were returned. Linking brokerages with option **2** (`investments`) "
-                "populates tickers, quantities, and cost basis."
-            )
-        else:
+        bucket_order = ["Active Investments", "401(k) & Retirement", "Future RSUs", "HSA"]
+        bucket_totals = {
+            b: float(inv_accts.loc[inv_accts["bucket"] == b, "current"].fillna(0).sum())
+            for b in bucket_order
+        }
+        vested_total = (
+            bucket_totals["Active Investments"]
+            + bucket_totals["401(k) & Retirement"]
+            + bucket_totals["HSA"]
+        )
+        grand_total = vested_total + bucket_totals["Future RSUs"]
+
+        # Summary KPI row separating Active, 401(k), Future RSUs, and HSA
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Active Investments", f"${bucket_totals['Active Investments']:,.2f}")
+        k2.metric("401(k) & Retirement", f"${bucket_totals['401(k) & Retirement']:,.2f}")
+        k3.metric("Future RSUs", f"${bucket_totals['Future RSUs']:,.2f}")
+        k4.metric("HSA", f"${bucket_totals['HSA']:,.2f}")
+        k5.metric(
+            "Total (Excl. RSUs)",
+            f"${vested_total:,.2f}",
+            delta=f"${grand_total:,.2f} incl. RSUs",
+            delta_color="off",
+        )
+
+        # Map account_id -> bucket so holdings and balance history can be filtered cleanly
+        acct_bucket_map = dict(zip(inv_accts["account_id"], inv_accts["bucket"]))
+        if not holdings_df.empty:
             holdings_df = holdings_df.copy()
+            holdings_df["bucket"] = holdings_df["account_id"].map(acct_bucket_map).fillna("Active Investments")
             holdings_df["gain_loss"] = holdings_df["institution_value"].fillna(0) - holdings_df["cost_basis"].fillna(0)
             holdings_df["gain_loss_pct"] = holdings_df.apply(
                 lambda r: (r["gain_loss"] / r["cost_basis"] * 100)
@@ -582,71 +632,109 @@ with tab_investments:
                 axis=1,
             )
 
-            h_left, h_right = st.columns(2)
-            with h_left:
-                st.subheader("Allocation by Ticker")
-                by_ticker = (
-                    holdings_df.groupby("ticker", as_index=False)["institution_value"]
-                    .sum()
-                    .sort_values("institution_value", ascending=False)
-                )
-                st.bar_chart(by_ticker.set_index("ticker")["institution_value"].head(15))
-            with h_right:
-                st.subheader("Allocation by Asset Type")
-                by_type = (
-                    holdings_df.groupby("security_type", as_index=False)["institution_value"]
-                    .sum()
-                    .sort_values("institution_value", ascending=False)
-                )
-                st.bar_chart(by_type.set_index("security_type")["institution_value"])
-
-            st.subheader("Holdings Detail")
-            st.dataframe(
-                holdings_df[
-                    [
-                        "institution",
-                        "account_name",
-                        "ticker",
-                        "security_name",
-                        "security_type",
-                        "quantity",
-                        "institution_price",
-                        "institution_value",
-                        "cost_basis",
-                        "gain_loss",
-                        "gain_loss_pct",
-                    ]
-                ].rename(
-                    columns={
-                        "institution": "Brokerage",
-                        "account_name": "Account",
-                        "ticker": "Ticker",
-                        "security_name": "Name",
-                        "security_type": "Type",
-                        "quantity": "Qty",
-                        "institution_price": "Price ($)",
-                        "institution_value": "Value ($)",
-                        "cost_basis": "Cost Basis ($)",
-                        "gain_loss": "Gain/Loss ($)",
-                        "gain_loss_pct": "Gain/Loss (%)",
-                    }
-                ),
-                use_container_width=True,
-                hide_index=True,
-            )
-
         hist_df = load_balance_history_df()
         inv_hist = (
-            hist_df[hist_df["account_type"].fillna("").str.lower() == "investment"]
+            hist_df[hist_df["account_type"].fillna("").str.lower() == "investment"].copy()
             if not hist_df.empty
             else pd.DataFrame()
         )
         if not inv_hist.empty:
-            st.subheader("Investment Value Over Time")
-            inv_pivot = inv_hist.pivot_table(
-                index="recorded_date", columns="account_label", values="current", aggfunc="last"
-            )
-            st.line_chart(inv_pivot)
+            inv_hist["bucket"] = inv_hist["account_id"].map(acct_bucket_map).fillna("Active Investments")
+
+        # Bucket selector / sub-tabs
+        present_buckets = [b for b in bucket_order if not inv_accts[inv_accts["bucket"] == b].empty]
+        sub_tabs = st.tabs(present_buckets + ["All Combined"])
+
+        def _render_investment_slice(slice_accts: pd.DataFrame, slice_holdings: pd.DataFrame, slice_hist: pd.DataFrame, bucket_label: str) -> None:
+            slice_total = float(slice_accts["current"].fillna(0).sum())
+            cols = st.columns(min(len(slice_accts), 4))
+            for idx, (_, row) in enumerate(slice_accts.iterrows()):
+                bal = float(row["current"] or 0.0)
+                pct = (bal / slice_total * 100) if slice_total > 0 else 0.0
+                cols[idx % len(cols)].metric(
+                    label=f"{row['name']} ({row['bank']})",
+                    value=f"${bal:,.2f}",
+                    delta=f"{pct:.1f}% of section",
+                    delta_color="off",
+                )
+
+            if bucket_label == "Future RSUs" and slice_holdings.empty:
+                st.caption(
+                    "Future / unvested RSU grants are tracked by total grant value above and kept "
+                    "separate from your vested Active Investments and 401(k)."
+                )
+            elif not slice_holdings.empty:
+                h_left, h_right = st.columns(2)
+                with h_left:
+                    st.markdown("**Allocation by Ticker**")
+                    by_ticker = (
+                        slice_holdings.groupby("ticker", as_index=False)["institution_value"]
+                        .sum()
+                        .sort_values("institution_value", ascending=False)
+                    )
+                    st.bar_chart(by_ticker.set_index("ticker")["institution_value"].head(15))
+                with h_right:
+                    st.markdown("**Allocation by Asset Type**")
+                    by_type = (
+                        slice_holdings.groupby("security_type", as_index=False)["institution_value"]
+                        .sum()
+                        .sort_values("institution_value", ascending=False)
+                    )
+                    st.bar_chart(by_type.set_index("security_type")["institution_value"])
+
+                st.markdown("**Holdings Detail**")
+                st.dataframe(
+                    slice_holdings[
+                        [
+                            "institution",
+                            "account_name",
+                            "ticker",
+                            "security_name",
+                            "security_type",
+                            "quantity",
+                            "institution_price",
+                            "institution_value",
+                            "cost_basis",
+                            "gain_loss",
+                            "gain_loss_pct",
+                        ]
+                    ].rename(
+                        columns={
+                            "institution": "Brokerage",
+                            "account_name": "Account",
+                            "ticker": "Ticker",
+                            "security_name": "Name",
+                            "security_type": "Type",
+                            "quantity": "Qty",
+                            "institution_price": "Price ($)",
+                            "institution_value": "Value ($)",
+                            "cost_basis": "Cost Basis ($)",
+                            "gain_loss": "Gain/Loss ($)",
+                            "gain_loss_pct": "Gain/Loss (%)",
+                        }
+                    ),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+            if not slice_hist.empty:
+                st.markdown("**Value Over Time**")
+                inv_pivot = slice_hist.pivot_table(
+                    index="recorded_date", columns="account_label", values="current", aggfunc="last"
+                )
+                st.line_chart(inv_pivot)
+
+        for tab_obj, b_name in zip(sub_tabs[:-1], present_buckets):
+            with tab_obj:
+                _render_investment_slice(
+                    inv_accts[inv_accts["bucket"] == b_name],
+                    holdings_df[holdings_df["bucket"] == b_name] if not holdings_df.empty else pd.DataFrame(),
+                    inv_hist[inv_hist["bucket"] == b_name] if not inv_hist.empty else pd.DataFrame(),
+                    b_name,
+                )
+
+        with sub_tabs[-1]:
+            _render_investment_slice(inv_accts, holdings_df, inv_hist, "All Combined")
 
 with tab_locations:
     st.subheader("Spending by Location")
