@@ -56,10 +56,9 @@ def get_client():
     load_env_file()
 
     try:
-        import plaid
-        from plaid.api import plaid_api
-    except ImportError:
-        print("Error: plaid-python is not installed.")
+        from plaid import Plaid, PlaidEnvironment
+    except ImportError as exc:
+        print(f"Error importing plaid-python: {exc}")
         print("Run: python -m pip install -r requirements.txt")
         sys.exit(1)
 
@@ -77,18 +76,18 @@ def get_client():
         sys.exit(1)
 
     env_map = {
-        "sandbox": plaid.Environment.Sandbox,
-        "production": plaid.Environment.Production,
+        "sandbox": PlaidEnvironment.SANDBOX,
+        "production": PlaidEnvironment.PRODUCTION,
     }
     if env_name not in env_map:
         print(f"Error: Unsupported PLAID_ENV '{env_name}'. Use 'sandbox' or 'production'.")
         sys.exit(1)
 
-    configuration = plaid.Configuration(
-        host=env_map[env_name],
-        api_key={"clientId": client_id, "secret": secret},
+    return Plaid(
+        environment=env_map[env_name],
+        client_id=client_id,
+        secret=secret,
     )
-    return plaid_api.PlaidApi(plaid.ApiClient(configuration))
 
 
 def load_tokens() -> dict[str, dict[str, str]]:
@@ -123,16 +122,11 @@ def create_link_token(
     - Re-authenticate existing bank (Update Mode): pass the existing access_token.
       Update Mode preserves your existing Item slot on Plaid's 10-Item Free Trial.
     """
-    from plaid.model.country_code import CountryCode
-    from plaid.model.link_token_create_request import LinkTokenCreateRequest
-    from plaid.model.link_token_create_request_user import LinkTokenCreateRequestUser
-    from plaid.model.products import Products
-
     kwargs: dict[str, Any] = {
         "client_name": "Personal Finance Dashboard",
-        "country_codes": [CountryCode("US")],
+        "country_codes": ["US"],
         "language": "en",
-        "user": LinkTokenCreateRequestUser(client_user_id=user_id),
+        "user": {"client_user_id": user_id},
     }
 
     if access_token:
@@ -140,21 +134,16 @@ def create_link_token(
         kwargs["access_token"] = access_token
     else:
         # Read-only transactions product (never requests transfer/payment write access)
-        kwargs["products"] = [Products("transactions")]
+        kwargs["products"] = ["transactions"]
 
-    response = client.link_token_create(LinkTokenCreateRequest(**kwargs))
-    return response["link_token"]
+    response = client.link.create_token(**kwargs)
+    return response.link_token
 
 
 def exchange_public_token(client, public_token: str) -> tuple[str, str]:
     """Exchange a public_token from Plaid Link for a permanent access_token."""
-    from plaid.model.item_public_token_exchange_request import (
-        ItemPublicTokenExchangeRequest,
-    )
-
-    request = ItemPublicTokenExchangeRequest(public_token=public_token)
-    response = client.item_public_token_exchange(request)
-    return response["access_token"], response["item_id"]
+    response = client.item.exchange_public_token(public_token=public_token)
+    return response.access_token, response.item_id
 
 
 def sync_bank(
@@ -164,17 +153,12 @@ def sync_bank(
     item_id: str,
 ) -> dict[str, int]:
     """Sync balances and incremental transactions for one bank into SQLite."""
-    from plaid.model.accounts_balance_get_request import AccountsBalanceGetRequest
-    from plaid.model.transactions_sync_request import TransactionsSyncRequest
-
     db.init_db()
     db.upsert_item(item_id=item_id, label=label, env=get_plaid_env())
 
     # 1. Fetch latest balances and account metadata
-    bal_res = client.accounts_balance_get(
-        AccountsBalanceGetRequest(access_token=access_token)
-    )
-    acct_count = db.upsert_accounts(item_id=item_id, accounts=bal_res["accounts"])
+    bal_res = client.accounts.get_balance(access_token=access_token)
+    acct_count = db.upsert_accounts(item_id=item_id, accounts=bal_res.accounts)
 
     # 2. Incrementally sync transactions using saved cursor
     cursor = db.get_sync_cursor(item_id) or ""
@@ -185,20 +169,20 @@ def sync_bank(
         req_kwargs: dict[str, Any] = {"access_token": access_token}
         if cursor:
             req_kwargs["cursor"] = cursor
-        sync_res = client.transactions_sync(TransactionsSyncRequest(**req_kwargs))
+        sync_res = client.transactions.sync(**req_kwargs)
 
         batch_stats = db.apply_transaction_sync(
             item_id=item_id,
-            added=sync_res["added"],
-            modified=sync_res["modified"],
-            removed=sync_res["removed"],
+            added=sync_res.added,
+            modified=sync_res.modified,
+            removed=sync_res.removed,
         )
         totals["added"] += batch_stats["added"]
         totals["modified"] += batch_stats["modified"]
         totals["removed"] += batch_stats["removed"]
 
-        cursor = sync_res["next_cursor"]
-        has_more = bool(sync_res["has_more"])
+        cursor = sync_res.next_cursor
+        has_more = bool(sync_res.has_more)
 
     if cursor:
         db.set_sync_cursor(item_id, cursor)
