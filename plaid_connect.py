@@ -64,11 +64,15 @@ def get_client():
         sys.exit(1)
 
     client_id = os.environ.get("PLAID_CLIENT_ID")
-    secret = os.environ.get("PLAID_SECRET")
     env_name = get_plaid_env()
+    secret = (
+        os.environ.get("PLAID_PRODUCTION_SECRET")
+        if env_name == "production"
+        else os.environ.get("PLAID_SANDBOX_SECRET")
+    ) or os.environ.get("PLAID_SECRET")
 
     if not client_id or not secret:
-        print("Error: PLAID_CLIENT_ID and PLAID_SECRET must be set.")
+        print("Error: PLAID_CLIENT_ID and the secret for your active PLAID_ENV must be set.")
         print(f"Copy .env.example to {ENV_FILE.name} and add your Plaid keys.")
         sys.exit(1)
 
