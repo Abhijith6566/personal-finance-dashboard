@@ -180,6 +180,15 @@ def load_transactions_df() -> pd.DataFrame:
                 df["payment_channel"].fillna(""),
             )
         ]
+        # Auto-classify Zelle / transfers from Abhijith into Jahnavi's accounts as TRANSFER_IN
+        # (unless the user explicitly set a custom_category override).
+        is_zelle_to_jahnavi = (
+            df["custom_category"].isna()
+            & (df["amount"] < 0)
+            & (df["owner"].str.lower() == "jahnavi")
+            & df["description"].fillna("").str.upper().str.contains("ABHIJITH", regex=False)
+        )
+        df.loc[is_zelle_to_jahnavi, "category"] = "TRANSFER_IN"
     return df
 
 
