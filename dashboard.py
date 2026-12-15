@@ -88,6 +88,7 @@ def load_accounts_df() -> pd.DataFrame:
             """
             SELECT
                 a.account_id,
+                COALESCE(NULLIF(i.owner, ''), 'Abhijith') AS owner,
                 i.label AS bank,
                 i.env,
                 a.name,
@@ -115,6 +116,7 @@ def load_transactions_df() -> pd.DataFrame:
             SELECT
                 t.transaction_id,
                 t.date,
+                COALESCE(NULLIF(i.owner, ''), 'Abhijith') AS owner,
                 i.label AS bank,
                 a.name AS account_name,
                 a.type AS account_type,
@@ -165,6 +167,7 @@ def load_balance_history_df() -> pd.DataFrame:
             SELECT
                 bh.recorded_date,
                 a.account_id,
+                COALESCE(NULLIF(i.owner, ''), 'Abhijith') AS owner,
                 i.label || ' - ' || a.name AS account_label,
                 a.type AS account_type,
                 a.subtype AS account_subtype,
@@ -197,6 +200,7 @@ def load_holdings_df() -> pd.DataFrame:
             """
             SELECT
                 h.account_id,
+                COALESCE(NULLIF(i.owner, ''), 'Abhijith') AS owner,
                 i.label AS institution,
                 a.name AS account_name,
                 COALESCE(NULLIF(h.ticker, ''), h.security_name) AS ticker,
@@ -302,7 +306,15 @@ else:
     start_date = st.sidebar.date_input("Start Date", value=min_tx_date)
     end_date = st.sidebar.date_input("End Date", value=max(max_tx_date, today))
 
-banks = sorted(accounts_df["bank"].dropna().unique().tolist())
+owners = sorted(accounts_df["owner"].dropna().unique().tolist())
+selected_owners = st.sidebar.multiselect("Owners (Household)", owners, default=owners)
+
+banks = sorted(
+    accounts_df.loc[accounts_df["owner"].isin(selected_owners), "bank"]
+    .dropna()
+    .unique()
+    .tolist()
+)
 selected_banks = st.sidebar.multiselect("Banks", banks, default=banks)
 
 acct_types = sorted(accounts_df["type"].dropna().unique().tolist())
@@ -314,7 +326,9 @@ exclude_transfers = st.sidebar.checkbox(
 
 # Apply filters
 filtered_accounts = accounts_df[
-    accounts_df["bank"].isin(selected_banks) & accounts_df["type"].isin(selected_types)
+    accounts_df["owner"].isin(selected_owners)
+    & accounts_df["bank"].isin(selected_banks)
+    & accounts_df["type"].isin(selected_types)
 ]
 
 filtered_tx = tx_df.copy()
@@ -322,6 +336,7 @@ if not filtered_tx.empty:
     filtered_tx = filtered_tx[
         (filtered_tx["date"].dt.date >= start_date)
         & (filtered_tx["date"].dt.date <= end_date)
+        & (filtered_tx["owner"].isin(selected_owners))
         & (filtered_tx["bank"].isin(selected_banks))
         & (filtered_tx["account_type"].isin(selected_types))
     ]
@@ -463,7 +478,8 @@ with tab_overview:
 with tab_savings:
     st.subheader("Savings Buckets & Goals")
     savings_accts = accounts_df[
-        accounts_df["subtype"].fillna("").str.lower() == "savings"
+        accounts_df["owner"].isin(selected_owners)
+        & (accounts_df["subtype"].fillna("").str.lower() == "savings")
     ].copy()
     goals_df = load_savings_goals_df()
 
@@ -500,7 +516,8 @@ with tab_savings:
 
         # Savings contributions, interest earned, and savings rate
         sav_tx = tx_df[
-            (tx_df["account_subtype"].fillna("").str.lower() == "savings")
+            (tx_df["owner"].isin(selected_owners))
+            & (tx_df["account_subtype"].fillna("").str.lower() == "savings")
             & (tx_df["date"].dt.date >= start_date)
             & (tx_df["date"].dt.date <= end_date)
         ].copy() if not tx_df.empty else pd.DataFrame()
@@ -575,9 +592,12 @@ with tab_savings:
 with tab_investments:
     st.subheader("Investment Accounts & Holdings")
     inv_accts = accounts_df[
-        accounts_df["type"].fillna("").str.lower() == "investment"
+        accounts_df["owner"].isin(selected_owners)
+        & (accounts_df["type"].fillna("").str.lower() == "investment")
     ].copy()
     holdings_df = load_holdings_df()
+    if not holdings_df.empty:
+        holdings_df = holdings_df[holdings_df["owner"].isin(selected_owners)].copy()
 
     if inv_accts.empty:
         st.info(
@@ -784,7 +804,7 @@ with tab_locations:
 with tab_accounts:
     st.subheader("Linked Accounts")
     display_accts = filtered_accounts[
-        ["bank", "name", "mask", "type", "subtype", "available", "current", "credit_limit", "updated_at"]
+        ["owner", "bank", "name", "mask", "type", "subtype", "available", "current", "credit_limit", "updated_at"]
     ]
     st.dataframe(display_accts, use_container_width=True, hide_index=True)
 
@@ -816,6 +836,7 @@ with tab_transactions:
 
         display_cols = [
             "date",
+            "owner",
             "bank",
             "account_name",
             "merchant",

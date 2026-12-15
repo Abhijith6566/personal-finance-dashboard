@@ -49,6 +49,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 item_id TEXT PRIMARY KEY,
                 label TEXT UNIQUE NOT NULL,
                 env TEXT NOT NULL,
+                owner TEXT DEFAULT 'Abhijith',
+                profile TEXT DEFAULT 'primary',
                 sync_cursor TEXT,
                 last_synced_at TEXT
             );
@@ -137,6 +139,18 @@ def init_db(db_path: Path = DB_PATH) -> None:
             """
         )
 
+        # Safe migration for existing finance.db files created before owner/profile support
+        existing_item_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(items)").fetchall()
+        }
+        if "owner" not in existing_item_cols:
+            conn.execute("ALTER TABLE items ADD COLUMN owner TEXT DEFAULT 'Abhijith'")
+            conn.execute("UPDATE items SET owner = 'Abhijith' WHERE owner IS NULL OR owner = ''")
+        if "profile" not in existing_item_cols:
+            conn.execute("ALTER TABLE items ADD COLUMN profile TEXT DEFAULT 'primary'")
+            conn.execute("UPDATE items SET profile = 'primary' WHERE profile IS NULL OR profile = ''")
+
         # Safe migration for existing finance.db files created before location support
         existing_cols = {
             row["name"]
@@ -158,18 +172,27 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 )
 
 
-def upsert_item(item_id: str, label: str, env: str, db_path: Path = DB_PATH) -> None:
+def upsert_item(
+    item_id: str,
+    label: str,
+    env: str,
+    owner: str = "Abhijith",
+    profile: str = "primary",
+    db_path: Path = DB_PATH,
+) -> None:
     init_db(db_path)
     with get_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO items (item_id, label, env)
-            VALUES (?, ?, ?)
+            INSERT INTO items (item_id, label, env, owner, profile)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(item_id) DO UPDATE SET
                 label = excluded.label,
-                env = excluded.env
+                env = excluded.env,
+                owner = excluded.owner,
+                profile = excluded.profile
             """,
-            (item_id, label, env),
+            (item_id, label, env, owner, profile),
         )
 
 
