@@ -67,6 +67,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 current REAL,
                 credit_limit REAL,
                 currency TEXT,
+                is_excluded INTEGER DEFAULT 0,
                 updated_at TEXT,
                 FOREIGN KEY (item_id) REFERENCES items(item_id) ON DELETE CASCADE
             );
@@ -150,6 +151,15 @@ def init_db(db_path: Path = DB_PATH) -> None:
         if "profile" not in existing_item_cols:
             conn.execute("ALTER TABLE items ADD COLUMN profile TEXT DEFAULT 'primary'")
             conn.execute("UPDATE items SET profile = 'primary' WHERE profile IS NULL OR profile = ''")
+
+        # Safe migration for accounts.is_excluded (for authorized-user / joint duplicate accounts)
+        existing_acct_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        if "is_excluded" not in existing_acct_cols:
+            conn.execute("ALTER TABLE accounts ADD COLUMN is_excluded INTEGER DEFAULT 0")
+            conn.execute("UPDATE accounts SET is_excluded = 0 WHERE is_excluded IS NULL")
 
         # Safe migration for existing finance.db files created before location support
         existing_cols = {
@@ -398,6 +408,18 @@ def apply_transaction_sync(
     return stats
 
 
+def set_account_excluded(
+    account_id: str, excluded: bool, db_path: Path = DB_PATH
+) -> None:
+    """Exclude or re-include an account (e.g., authorized-user duplicate) from totals & charts."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE accounts SET is_excluded = ? WHERE account_id = ?",
+            (1 if excluded else 0, account_id),
+        )
+
+
 def set_custom_category(
     transaction_id: str, custom_category: str | None, db_path: Path = DB_PATH
 ) -> None:
@@ -492,6 +514,7 @@ def get_category_and_inflow_summary(db_path: Path = DB_PATH) -> dict[str, Any]:
             JOIN accounts a ON a.account_id = t.account_id
             WHERE t.amount < 0
               AND a.type = 'depository'
+              AND COALESCE(a.is_excluded, 0) = 0
               AND COALESCE(t.custom_category, t.category_primary) NOT IN ({placeholders})
             """,
             transfer_params,
@@ -504,7 +527,9 @@ def get_category_and_inflow_summary(db_path: Path = DB_PATH) -> dict[str, Any]:
                 COUNT(*) AS tx_count,
                 ROUND(SUM(t.amount), 2) AS total_spend
             FROM transactions t
+            JOIN accounts a ON a.account_id = t.account_id
             WHERE t.amount > 0
+              AND COALESCE(a.is_excluded, 0) = 0
               AND COALESCE(t.custom_category, t.category_primary) NOT IN ({placeholders})
             GROUP BY category
             ORDER BY total_spend DESC
@@ -517,6 +542,7 @@ def get_category_and_inflow_summary(db_path: Path = DB_PATH) -> dict[str, Any]:
             SELECT i.label AS bank, a.name, a.type, a.subtype, a.available, a.current, a.currency
             FROM accounts a
             JOIN items i ON i.item_id = a.item_id
+            WHERE COALESCE(a.is_excluded, 0) = 0
             ORDER BY i.label, a.type, a.name
             """
         ).fetchall()

@@ -123,6 +123,7 @@ def load_accounts_df() -> pd.DataFrame:
                 a.current,
                 a.credit_limit,
                 a.currency,
+                COALESCE(a.is_excluded, 0) AS is_excluded,
                 a.updated_at
             FROM accounts a
             JOIN items i ON i.item_id = a.item_id
@@ -164,6 +165,7 @@ def load_transactions_df() -> pd.DataFrame:
             FROM transactions t
             JOIN accounts a ON a.account_id = t.account_id
             JOIN items i ON i.item_id = t.item_id
+            WHERE COALESCE(a.is_excluded, 0) = 0
             ORDER BY t.date DESC, t.transaction_id DESC
             """,
             conn,
@@ -208,6 +210,7 @@ def load_balance_history_df() -> pd.DataFrame:
             FROM balance_history bh
             JOIN accounts a ON a.account_id = bh.account_id
             JOIN items i ON i.item_id = a.item_id
+            WHERE COALESCE(a.is_excluded, 0) = 0
             ORDER BY bh.recorded_date ASC
             """,
             conn,
@@ -247,6 +250,7 @@ def load_holdings_df() -> pd.DataFrame:
             FROM investment_holdings h
             JOIN accounts a ON a.account_id = h.account_id
             JOIN items i ON i.item_id = h.item_id
+            WHERE COALESCE(a.is_excluded, 0) = 0
             ORDER BY h.institution_value DESC
             """,
             conn,
@@ -301,7 +305,8 @@ if st.sidebar.button("Full Re-sync (Backfill Locations)", use_container_width=Tr
 
 st.sidebar.divider()
 
-accounts_df = load_accounts_df()
+all_accounts_df = load_accounts_df()
+accounts_df = all_accounts_df[all_accounts_df["is_excluded"] == 0].copy() if not all_accounts_df.empty else all_accounts_df
 tx_df = load_transactions_df()
 
 if accounts_df.empty and tx_df.empty:
@@ -858,6 +863,28 @@ with tab_accounts:
         ["owner", "bank", "name", "mask", "type", "subtype", "available", "current", "credit_limit", "updated_at"]
     ]
     st.dataframe(display_accts, use_container_width=True, hide_index=True)
+
+    with st.expander("Manage Excluded / Duplicate Accounts (Authorized Users or Joint Accounts)"):
+        st.caption(
+            "Excluded accounts are ignored in all KPIs, charts, and transaction tables, "
+            "and stay excluded across future Plaid syncs."
+        )
+        if not all_accounts_df.empty:
+            acct_choices = {
+                f"[{'EXCLUDED' if r['is_excluded'] else 'ACTIVE'}] {r['owner']} | {r['bank']} - {r['name']} (...{r['mask'] or 'n/a'}) | ${float(r['current'] or 0):,.2f}": (
+                    r["account_id"],
+                    bool(r["is_excluded"]),
+                )
+                for _, r in all_accounts_df.iterrows()
+            }
+            chosen_lbl = st.selectbox("Select account", list(acct_choices.keys()))
+            chosen_acct_id, currently_excluded = acct_choices[chosen_lbl]
+            action_label = "Re-include Account" if currently_excluded else "Exclude Duplicate Account"
+            if st.button(action_label):
+                db.set_account_excluded(chosen_acct_id, not currently_excluded)
+                clear_caches()
+                st.success("Account visibility updated!")
+                st.rerun()
 
     hist_df = load_balance_history_df()
     if not hist_df.empty:
