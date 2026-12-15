@@ -72,6 +72,30 @@ def classify_investment_bucket(name: str, subtype: str) -> str:
         return "HSA"
     return "Active Investments"
 
+
+def is_month_end_payroll(row: pd.Series, window_days: int = 5) -> bool:
+    """Return True for salary/payroll direct deposits landing in the last N days of a month."""
+    if float(row.get("amount", 0.0)) >= 0:
+        return False
+    if str(row.get("account_type", "")).lower() != "depository":
+        return False
+
+    tx_dt = row["date"]
+    days_left = (tx_dt + pd.offsets.MonthEnd(0) - tx_dt).days
+    if days_left >= window_days:
+        return False
+
+    subcat = str(row.get("subcategory") or "").upper()
+    desc = str(row.get("description") or "").upper()
+    if "INTEREST" in subcat or "INTEREST PAID" in desc:
+        return False
+
+    if subcat in ("INCOME_SALARY", "INCOME_WAGES"):
+        return True
+    if any(k in desc for k in ("PAYROLL", "SALARY", "DIRECT DEP", "AMAZON.COM SVCS")):
+        return True
+    return False
+
 st.set_page_config(
     page_title="Personal Finance Dashboard",
     page_icon="💳",
@@ -323,6 +347,24 @@ selected_types = st.sidebar.multiselect("Account Types", acct_types, default=acc
 exclude_transfers = st.sidebar.checkbox(
     "Exclude internal transfers & CC payments", value=True
 )
+shift_month_end_payroll = st.sidebar.checkbox(
+    "Carry month-end payroll to next month",
+    value=True,
+    help="Counts salary direct deposits posted in the last 5 days of a month (e.g., Nov 28–30) toward the next month's inflow (Dec).",
+)
+
+# Compute effective budget date/month without altering raw bank dates in SQLite
+if not tx_df.empty:
+    tx_df = tx_df.copy()
+    if shift_month_end_payroll:
+        is_carryover = tx_df.apply(is_month_end_payroll, axis=1)
+        tx_df["effective_date"] = tx_df["date"].where(
+            ~is_carryover,
+            (tx_df["date"] + pd.offsets.MonthBegin(1)),
+        )
+    else:
+        tx_df["effective_date"] = tx_df["date"]
+    tx_df["month"] = tx_df["effective_date"].dt.to_period("M").astype(str)
 
 # Apply filters
 filtered_accounts = accounts_df[
@@ -334,8 +376,8 @@ filtered_accounts = accounts_df[
 filtered_tx = tx_df.copy()
 if not filtered_tx.empty:
     filtered_tx = filtered_tx[
-        (filtered_tx["date"].dt.date >= start_date)
-        & (filtered_tx["date"].dt.date <= end_date)
+        (filtered_tx["effective_date"].dt.date >= start_date)
+        & (filtered_tx["effective_date"].dt.date <= end_date)
         & (filtered_tx["owner"].isin(selected_owners))
         & (filtered_tx["bank"].isin(selected_banks))
         & (filtered_tx["account_type"].isin(selected_types))
