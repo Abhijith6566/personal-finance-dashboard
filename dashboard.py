@@ -183,6 +183,20 @@ def budget_status_label(actual: float, min_amt: float, max_amt: float) -> str:
         return "Below Min"
     return "In Target Range"
 
+
+def is_excluded_transfer(df: pd.DataFrame) -> pd.Series:
+    """Return True for internal transfers/CC payments unless mapped to a spending budget via override/merchant rule."""
+    is_transfer_cat = df["category"].isin(db.TRANSFER_PRIMARY_CATEGORIES)
+    explicit_transfer_override = df["custom_category"].fillna("").isin(
+        db.TRANSFER_PRIMARY_CATEGORIES
+    )
+    has_explicit_budget_mapping = (
+        (df["amount"] > 0)
+        & df["budget_source"].isin(["Override", "Merchant Rule"])
+        & ~explicit_transfer_override
+    )
+    return is_transfer_cat & ~has_explicit_budget_mapping
+
 st.set_page_config(
     page_title="Personal Finance Dashboard",
     page_icon="💳",
@@ -529,9 +543,7 @@ if not filtered_tx.empty:
         & (filtered_tx["account_type"].isin(selected_types))
     ]
     if exclude_transfers:
-        filtered_tx = filtered_tx[
-            ~filtered_tx["category"].isin(db.TRANSFER_PRIMARY_CATEGORIES)
-        ]
+        filtered_tx = filtered_tx[~is_excluded_transfer(filtered_tx)]
 
 # --- Header & KPI Metrics ---
 st.title("Personal Finance Dashboard")
@@ -635,9 +647,7 @@ with tab_budget:
             & budget_base_tx["account_type"].isin(selected_types)
         ]
         if exclude_transfers:
-            budget_base_tx = budget_base_tx[
-                ~budget_base_tx["category"].isin(db.TRANSFER_PRIMARY_CATEGORIES)
-            ]
+            budget_base_tx = budget_base_tx[~is_excluded_transfer(budget_base_tx)]
 
     budget_spend_all_months = (
         budget_base_tx[budget_base_tx["amount"] > 0].copy()
