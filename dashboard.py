@@ -104,6 +104,7 @@ def resolve_budget_category(
     budget_override: str,
     custom_category: str,
     merchant: str,
+    description: str,
     subcategory: str,
     plaid_category: str,
     valid_categories: list[str],
@@ -126,19 +127,45 @@ def resolve_budget_category(
     if custom_clean and custom_clean.lower() in valid_lower:
         return valid_lower[custom_clean.lower()], "Override"
 
+    desc_key = (description or "").strip().lower()
     merch_key = (merchant or "").strip().lower()
+    sub_key = (subcategory or "").strip().upper()
+    prim_key = (plaid_category or "").strip().upper()
+
+    # 1. Exact description match in merchant rules (e.g., 'costco gas' beats generic 'costco')
+    if desc_key and desc_key in merchant_rules:
+        target = merchant_rules[desc_key]
+        if target in valid_set:
+            return target, "Merchant Rule"
+
+    # 2. Multi-word merchant rule substring match on description (longest rule first, e.g. 'costco gas' matches 'COSTCO GAS #0110')
+    if desc_key and merchant_rules:
+        for rule_key in sorted(merchant_rules.keys(), key=len, reverse=True):
+            if " " in rule_key and rule_key in desc_key:
+                target = merchant_rules[rule_key]
+                if target in valid_set:
+                    return target, "Merchant Rule"
+
+    # 3. Fuel / gas transactions (TRANSPORTATION_GAS) take priority over generic store rules
+    #    so warehouse fuel stations (e.g., Costco Gas where merchant_name='Costco') stay in Gasoline.
+    if sub_key == "TRANSPORTATION_GAS" and sub_key in plaid_rules:
+        target = plaid_rules[sub_key]
+        if target in valid_set:
+            return target, "Category Rule"
+
+    # 4. Exact merchant match in merchant rules (e.g., 'costco' -> 'Grocery')
     if merch_key and merch_key in merchant_rules:
         target = merchant_rules[merch_key]
         if target in valid_set:
             return target, "Merchant Rule"
 
-    sub_key = (subcategory or "").strip().upper()
+    # 5. Plaid detailed subcategory rule
     if sub_key and sub_key in plaid_rules:
         target = plaid_rules[sub_key]
         if target in valid_set:
             return target, "Category Rule"
 
-    prim_key = (plaid_category or "").strip().upper()
+    # 6. Plaid primary category rule
     if prim_key and prim_key in plaid_rules:
         target = plaid_rules[prim_key]
         if target in valid_set:
@@ -399,13 +426,14 @@ if not tx_df.empty:
     tx_df = tx_df.copy()
     resolved = [
         resolve_budget_category(
-            b_ovr, c_cat, merch, subcat, p_cat,
+            b_ovr, c_cat, merch, desc, subcat, p_cat,
             budget_categories, plaid_budget_rules, merchant_budget_rules,
         )
-        for b_ovr, c_cat, merch, subcat, p_cat in zip(
+        for b_ovr, c_cat, merch, desc, subcat, p_cat in zip(
             tx_df["budget_category_override"].fillna(""),
             tx_df["custom_category"].fillna(""),
             tx_df["merchant"].fillna(""),
+            tx_df["description"].fillna(""),
             tx_df["subcategory"].fillna(""),
             tx_df["plaid_category"].fillna(""),
         )

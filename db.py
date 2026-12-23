@@ -30,6 +30,7 @@ DEFAULT_MONTHLY_BUDGETS: list[tuple[str, float, float, int]] = [
     ("Eating Out", 0.0, 0.0, 3),
     ("Shopping", 0.0, 0.0, 4),
     ("Personal Health", 0.0, 0.0, 5),
+    ("Gasoline", 0.0, 0.0, 6),
     ("Misc", 0.0, 0.0, 99),
 ]
 
@@ -71,6 +72,8 @@ DEFAULT_BUDGET_CATEGORY_RULES: dict[str, str] = {
     "MEDICAL_PRIMARY_CARE": "Personal Health",
     "MEDICAL_EYE_CARE": "Personal Health",
     "MEDICAL": "Personal Health",
+    # Gasoline / Fuel
+    "TRANSPORTATION_GAS": "Gasoline",
 }
 
 
