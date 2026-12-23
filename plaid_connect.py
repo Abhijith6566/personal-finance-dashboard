@@ -51,8 +51,22 @@ def get_plaid_env() -> str:
     return os.environ.get("PLAID_ENV", "sandbox").strip().lower()
 
 
-def get_client():
-    """Initialize and return a PlaidApi client using .env or environment variables."""
+def get_owner_name(profile: str = "primary") -> str:
+    load_env_file()
+    if profile == "partner":
+        return os.environ.get("PARTNER_OWNER_NAME", "Partner").strip() or "Partner"
+    return os.environ.get("PLAID_OWNER_NAME", "Primary").strip() or "Primary"
+
+
+def get_payroll_keywords() -> list[str]:
+    """Return optional extra uppercase payroll keywords from PAYROLL_KEYWORDS in .env."""
+    load_env_file()
+    raw = os.environ.get("PAYROLL_KEYWORDS", "")
+    return [kw.strip().upper() for kw in raw.split(",") if kw.strip()]
+
+
+def get_client(profile: str = "primary"):
+    """Initialize and return a Plaid client for 'primary' or 'partner' profile."""
     load_env_file()
 
     try:
@@ -62,26 +76,28 @@ def get_client():
         print("Run: python -m pip install -r requirements.txt")
         sys.exit(1)
 
-    client_id = os.environ.get("PLAID_CLIENT_ID")
     env_name = get_plaid_env()
+    prefix = "PARTNER_" if profile == "partner" else ""
+
+    client_id = os.environ.get(f"{prefix}PLAID_CLIENT_ID")
     secret = (
-        os.environ.get("PLAID_PRODUCTION_SECRET")
+        os.environ.get(f"{prefix}PLAID_PRODUCTION_SECRET")
         if env_name == "production"
-        else os.environ.get("PLAID_SANDBOX_SECRET")
-    ) or os.environ.get("PLAID_SECRET")
+        else os.environ.get(f"{prefix}PLAID_SANDBOX_SECRET")
+    ) or os.environ.get(f"{prefix}PLAID_SECRET")
 
     if not client_id or not secret:
-        print("Error: PLAID_CLIENT_ID and the secret for your active PLAID_ENV must be set.")
-        print(f"Copy .env.example to {ENV_FILE.name} and add your Plaid keys.")
-        sys.exit(1)
+        raise ValueError(
+            f"Missing Plaid credentials for '{profile}' profile in {ENV_FILE.name} "
+            f"(expected {prefix}PLAID_CLIENT_ID and {prefix}PLAID_{env_name.upper()}_SECRET)."
+        )
 
     env_map = {
         "sandbox": PlaidEnvironment.SANDBOX,
         "production": PlaidEnvironment.PRODUCTION,
     }
     if env_name not in env_map:
-        print(f"Error: Unsupported PLAID_ENV '{env_name}'. Use 'sandbox' or 'production'.")
-        sys.exit(1)
+        raise ValueError(f"Unsupported PLAID_ENV '{env_name}'. Use 'sandbox' or 'production'.")
 
     return Plaid(
         environment=env_map[env_name],
@@ -97,17 +113,32 @@ def load_tokens() -> dict[str, dict[str, str]]:
     return json.loads(TOKENS_FILE.read_text(encoding="utf-8"))
 
 
-def save_token(label: str, access_token: str, item_id: str) -> None:
+def save_token(
+    label: str,
+    access_token: str,
+    item_id: str,
+    profile: str = "primary",
+    owner: str | None = None,
+) -> None:
     """Save a bank's access_token in tokens.json and register the Item in SQLite."""
     env_name = get_plaid_env()
+    owner_name = owner or get_owner_name(profile)
     tokens = load_tokens()
     tokens[label] = {
         "access_token": access_token,
         "item_id": item_id,
         "env": env_name,
+        "profile": profile,
+        "owner": owner_name,
     }
     TOKENS_FILE.write_text(json.dumps(tokens, indent=2), encoding="utf-8")
-    db.upsert_item(item_id=item_id, label=label, env=env_name)
+    db.upsert_item(
+        item_id=item_id,
+        label=label,
+        env=env_name,
+        owner=owner_name,
+        profile=profile,
+    )
 
 
 def create_link_token(
@@ -154,10 +185,18 @@ def sync_bank(
     access_token: str,
     item_id: str,
     full_resync: bool = False,
+    profile: str = "primary",
+    owner: str | None = None,
 ) -> dict[str, int]:
     """Sync balances and incremental transactions for one bank into SQLite."""
     db.init_db()
-    db.upsert_item(item_id=item_id, label=label, env=get_plaid_env())
+    db.upsert_item(
+        item_id=item_id,
+        label=label,
+        env=get_plaid_env(),
+        owner=owner or get_owner_name(profile),
+        profile=profile,
+    )
 
     # 1. Fetch latest balances and account metadata
     bal_res = client.accounts.get_balance(access_token=access_token)
@@ -217,26 +256,34 @@ def sync_bank(
 
 
 def sync_all_banks(client=None, full_resync: bool = False) -> list[dict[str, Any]]:
-    """Sync all saved banks that match the active PLAID_ENV."""
-    if client is None:
-        client = get_client()
-
+    """Sync all saved banks matching the active PLAID_ENV using each bank's Plaid profile."""
     active_env = get_plaid_env()
     tokens = load_tokens()
+    clients_by_profile: dict[str, Any] = {}
+    if client is not None:
+        clients_by_profile["primary"] = client
+
     results: list[dict[str, Any]] = []
 
     for label, info in tokens.items():
         bank_env = info.get("env", "sandbox").lower()
         if bank_env != active_env:
             continue
+        profile = info.get("profile", "primary")
+        owner = info.get("owner") or get_owner_name(profile)
+        if profile not in clients_by_profile:
+            clients_by_profile[profile] = get_client(profile)
+
         stats = sync_bank(
-            client=client,
+            client=clients_by_profile[profile],
             label=label,
             access_token=info["access_token"],
             item_id=info["item_id"],
             full_resync=full_resync,
+            profile=profile,
+            owner=owner,
         )
-        results.append({"bank": label, **stats})
+        results.append({"bank": label, "owner": owner, **stats})
 
     return results
 
@@ -294,6 +341,16 @@ def pick_saved_bank() -> tuple[str, dict[str, str]] | None:
     return label, tokens[label]
 
 
+def pick_profile() -> str:
+    """Ask which Plaid account profile ('primary' or 'partner') to use."""
+    primary_name = get_owner_name("primary")
+    partner_name = get_owner_name("partner")
+    choice = input(
+        f"Which Plaid account? [1] {primary_name} (primary) / [2] {partner_name} (partner) [1]: "
+    ).strip()
+    return "partner" if choice == "2" else "primary"
+
+
 def open_link_in_browser(link_token: str) -> None:
     url = LINK_HTML.as_uri() + "?" + urllib.parse.urlencode({"token": link_token})
     print(f"\nlink_token:\n{link_token}\n")
@@ -316,25 +373,25 @@ def main() -> None:
     args = parser.parse_args()
 
     db.init_db()
-    client = get_client()
     env_name = get_plaid_env()
 
     if args.sync or args.full_resync:
         mode = "Full re-sync" if args.full_resync else "Syncing"
         print(f"{mode} for all '{env_name}' banks into {db.DB_PATH.name}...")
-        results = sync_all_banks(client, full_resync=args.full_resync)
+        results = sync_all_banks(full_resync=args.full_resync)
         if not results:
             print(f"No saved banks found for '{env_name}'.")
             return
         for r in results:
             print(
-                f"  [{r['bank']}] accounts={r['accounts']} "
-                f"added={r['added']} modified={r['modified']} removed={r['removed']}"
+                f"  [{r['bank']} | {r['owner']}] accounts={r['accounts']} "
+                f"added={r['added']} modified={r['modified']} "
+                f"removed={r['removed']} holdings={r['holdings']}"
             )
         print_summary()
         return
 
-    print(f"Connected to Plaid ({env_name} environment). Database: {db.DB_PATH.name}")
+    print(f"Plaid CLI ({env_name} environment). Database: {db.DB_PATH.name}")
 
     while True:
         print(
@@ -353,23 +410,46 @@ def main() -> None:
 
         try:
             if choice == "1":
-                link_token = create_link_token(client, products=["transactions"])
+                profile = pick_profile()
+                link_token = create_link_token(
+                    get_client(profile),
+                    user_id=f"{profile}-user-1",
+                    products=["transactions"],
+                )
                 open_link_in_browser(link_token)
             elif choice == "2":
-                link_token = create_link_token(client, products=["investments"])
+                profile = pick_profile()
+                link_token = create_link_token(
+                    get_client(profile),
+                    user_id=f"{profile}-user-1",
+                    products=["investments"],
+                )
                 open_link_in_browser(link_token)
             elif choice == "3":
+                profile = pick_profile()
                 public_token = input("Paste public_token: ").strip()
-                label = input("Give this institution a nickname (e.g., chase, fidelity): ").strip()
+                label = input("Give this institution a nickname (e.g., chase, partner-chase): ").strip()
                 if not public_token or not label:
                     print("Both public_token and nickname are required.")
                     continue
-                access_token, item_id = exchange_public_token(client, public_token)
-                save_token(label, access_token, item_id)
-                print(f"Saved '{label}' to {TOKENS_FILE.name} and registered in {db.DB_PATH.name}.")
+                profile_client = get_client(profile)
+                access_token, item_id = exchange_public_token(profile_client, public_token)
+                owner_name = get_owner_name(profile)
+                save_token(label, access_token, item_id, profile=profile, owner=owner_name)
+                print(
+                    f"Saved '{label}' (owner: {owner_name}, profile: {profile}) "
+                    f"to {TOKENS_FILE.name} and {db.DB_PATH.name}."
+                )
                 sync_now = input("Sync balances, transactions & holdings now? [Y/n]: ").strip().lower()
                 if sync_now in ("", "y", "yes"):
-                    stats = sync_bank(client, label, access_token, item_id)
+                    stats = sync_bank(
+                        profile_client,
+                        label,
+                        access_token,
+                        item_id,
+                        profile=profile,
+                        owner=owner_name,
+                    )
                     print(
                         f"Synced '{label}': accounts={stats['accounts']} "
                         f"added={stats['added']} modified={stats['modified']} "
@@ -379,16 +459,21 @@ def main() -> None:
                 picked = pick_saved_bank()
                 if picked:
                     label, info = picked
-                    link_token = create_link_token(client, access_token=info["access_token"])
-                    print(f"Opening Update Mode for '{label}' (no new Trial slot used)...")
+                    profile = info.get("profile", "primary")
+                    link_token = create_link_token(
+                        get_client(profile),
+                        user_id=f"{profile}-user-1",
+                        access_token=info["access_token"],
+                    )
+                    print(f"Opening Update Mode for '{label}' ({profile}, no new Trial slot used)...")
                     open_link_in_browser(link_token)
             elif choice == "5":
-                results = sync_all_banks(client)
+                results = sync_all_banks()
                 if not results:
                     print(f"No saved institutions for '{env_name}'.")
                 for r in results:
                     print(
-                        f"  [{r['bank']}] accounts={r['accounts']} "
+                        f"  [{r['bank']} | {r['owner']}] accounts={r['accounts']} "
                         f"added={r['added']} modified={r['modified']} "
                         f"removed={r['removed']} holdings={r['holdings']}"
                     )
@@ -396,7 +481,16 @@ def main() -> None:
                 picked = pick_saved_bank()
                 if picked:
                     label, info = picked
-                    stats = sync_bank(client, label, info["access_token"], info["item_id"])
+                    profile = info.get("profile", "primary")
+                    owner = info.get("owner") or get_owner_name(profile)
+                    stats = sync_bank(
+                        get_client(profile),
+                        label,
+                        info["access_token"],
+                        info["item_id"],
+                        profile=profile,
+                        owner=owner,
+                    )
                     print(
                         f"Synced '{label}': accounts={stats['accounts']} "
                         f"added={stats['added']} modified={stats['modified']} "
@@ -410,7 +504,10 @@ def main() -> None:
                     print("No saved institutions yet.")
                 else:
                     for name, info in tokens.items():
-                        print(f"  - {name} (env: {info.get('env')}, item_id: {info.get('item_id')})")
+                        print(
+                            f"  - {name} (owner: {info.get('owner', get_owner_name(info.get('profile', 'primary')))}, "
+                            f"profile: {info.get('profile', 'primary')}, env: {info.get('env')})"
+                        )
             elif choice == "9":
                 break
             else:

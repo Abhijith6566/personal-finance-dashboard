@@ -49,6 +49,7 @@ def fetch_credit_card_transactions(
             FROM transactions t
             JOIN accounts a ON a.account_id = t.account_id
             WHERE LOWER(a.type) = 'credit'
+              AND COALESCE(a.is_excluded, 0) = 0
               AND t.date >= ?
               AND t.date <= ?
               AND t.amount > 0
