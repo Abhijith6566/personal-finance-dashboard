@@ -197,6 +197,13 @@ def is_excluded_transfer(df: pd.DataFrame) -> pd.Series:
     )
     return is_transfer_cat & ~has_explicit_budget_mapping
 
+
+def is_spending_tx(df: pd.DataFrame) -> pd.Series:
+    """Return True for purchases (amount > 0) and credit card returns/refunds (amount < 0 on credit)."""
+    return (df["amount"] > 0) | (
+        (df["amount"] < 0) & (df["account_type"].str.lower() == "credit")
+    )
+
 st.set_page_config(
     page_title="Personal Finance Dashboard",
     page_icon="💳",
@@ -548,9 +555,9 @@ if not filtered_tx.empty:
 # --- Header & KPI Metrics ---
 st.title("Personal Finance Dashboard")
 
-# Plaid convention: amount > 0 is outflow (spending), amount < 0 is inflow (deposit/refund)
+# Plaid convention: amount > 0 is outflow (spending); amount < 0 on credit cards is a return/refund that reduces net spending.
 spending_df = (
-    filtered_tx[filtered_tx["amount"] > 0] if not filtered_tx.empty else pd.DataFrame()
+    filtered_tx[is_spending_tx(filtered_tx)] if not filtered_tx.empty else pd.DataFrame()
 )
 inflow_df = (
     filtered_tx[
@@ -650,7 +657,7 @@ with tab_budget:
             budget_base_tx = budget_base_tx[~is_excluded_transfer(budget_base_tx)]
 
     budget_spend_all_months = (
-        budget_base_tx[budget_base_tx["amount"] > 0].copy()
+        budget_base_tx[is_spending_tx(budget_base_tx)].copy()
         if not budget_base_tx.empty
         else pd.DataFrame()
     )
@@ -1560,7 +1567,7 @@ with tab_locations:
     if spending_df.empty:
         st.info("No spending transactions in this range.")
     else:
-        map_df = spending_df.dropna(subset=["location_lat", "location_lon"]).copy()
+        map_df = spending_df[spending_df["amount"] > 0].dropna(subset=["location_lat", "location_lon"]).copy()
         loc_df = spending_df[spending_df["location"] != ""].copy()
 
         if not map_df.empty:

@@ -885,7 +885,7 @@ def get_category_and_inflow_summary(db_path: Path = DB_PATH) -> dict[str, Any]:
                 ROUND(SUM(t.amount), 2) AS total_spend
             FROM transactions t
             JOIN accounts a ON a.account_id = t.account_id
-            WHERE t.amount > 0
+            WHERE (t.amount > 0 OR (t.amount < 0 AND LOWER(a.type) = 'credit'))
               AND COALESCE(a.is_excluded, 0) = 0
               AND COALESCE(t.custom_category, t.category_primary) NOT IN ({placeholders})
             GROUP BY category
