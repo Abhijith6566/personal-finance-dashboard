@@ -31,6 +31,7 @@ DEFAULT_MONTHLY_BUDGETS: list[tuple[str, float, float, int]] = [
     ("Shopping", 0.0, 0.0, 4),
     ("Personal Health", 0.0, 0.0, 5),
     ("Gasoline", 0.0, 0.0, 6),
+    ("Travel & Transportation", 0.0, 0.0, 7),
     ("Misc", 0.0, 0.0, 99),
 ]
 
@@ -74,6 +75,19 @@ DEFAULT_BUDGET_CATEGORY_RULES: dict[str, str] = {
     "MEDICAL": "Personal Health",
     # Gasoline / Fuel
     "TRANSPORTATION_GAS": "Gasoline",
+    # Travel & Transportation (non-gas)
+    "TRAVEL": "Travel & Transportation",
+    "TRAVEL_FLIGHTS": "Travel & Transportation",
+    "TRAVEL_LODGING": "Travel & Transportation",
+    "TRAVEL_RENTAL_CARS": "Travel & Transportation",
+    "TRAVEL_OTHER_TRAVEL": "Travel & Transportation",
+    "TRANSPORTATION": "Travel & Transportation",
+    "TRANSPORTATION_TAXIS_AND_RIDE_SHARES": "Travel & Transportation",
+    "TRANSPORTATION_PARKING": "Travel & Transportation",
+    "TRANSPORTATION_PUBLIC_TRANSIT": "Travel & Transportation",
+    "TRANSPORTATION_TOLLS": "Travel & Transportation",
+    "TRANSPORTATION_BIKES_AND_SCOOTERS": "Travel & Transportation",
+    "TRANSPORTATION_OTHER_TRANSPORTATION": "Travel & Transportation",
 }
 
 
